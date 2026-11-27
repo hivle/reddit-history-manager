@@ -1,0 +1,9 @@
+{
+  "name": "reddit-cleaner",
+  "version": "1.0.0",
+  "description": "Self-hosted web app to back up, mass-edit and mass-delete your own Reddit posts and comments",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}

@@ -1,0 +1,61 @@
+# Reddit Cleaner
+
+A self-hosted web app that logs into your Reddit account and lets you:
+
+- **Back up** all your posts and comments to JSON (every field Reddit returns) or CSV
+- **Mass-edit**: overwrite the text with your own message (`{random}` puts in random characters)
+- **Mass-delete**, or **edit then delete**. Overwriting first means archive sites that copy the latest version only see the placeholder.
+
+Filters: type, age ("older than N days"), max score, only these subreddits, never-touch subreddits, and keyword. Before any edit or delete it always saves a backup of the affected items to `backups/`.
+
+It has no dependencies. All you need is Node.js 18 or newer.
+
+## 1. Get Reddit API credentials
+
+1. Go to <https://www.reddit.com/prefs/apps> → **create another app…**
+2. Pick a type:
+   - **web app**: lets you use the "Log in with Reddit" button (recommended). Set the **redirect uri** to `http://localhost:8080/auth/callback`
+   - **script**: lets you log in with username and password (only works for the account that owns the app)
+3. Copy the client ID (the string under the app name) and the secret.
+
+> **Heads-up:** Since Reddit's *Responsible Builder Policy* (Nov 2025), new API credentials may need Reddit's manual approval. If the create-app page sends you to a policy page, submit the access request it links to and describe this as a personal tool for managing your own content. Existing app credentials still work.
+
+## 2. Configure and run
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env` and fill in `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, and your username in `REDDIT_USER_AGENT`. Then:
+
+```bash
+npm start
+```
+
+Open <http://localhost:8080>.
+
+## 3. Use it
+
+1. **Log in**, either with the button (OAuth) or with username, password and an optional 2FA code.
+2. **Scan.** Reddit only lists your newest ~1000 posts and ~1000 comments. *Deep scan* merges several sort orders (new, top, controversial, hot, and several time ranges) to find many older items beyond that limit. Content Reddit no longer lists at all can't be reached through the API. If you need everything, request your full data export at <https://www.reddit.com/settings/data-request>.
+3. **Filter** and select items. "Select all filtered" picks every match, not just the current page.
+4. **Back up** (download), then **Edit**, **Edit then delete**, or **Delete**. You must type a confirmation word first. Progress and a log appear at the bottom, and **Stop** cancels.
+
+To be thorough, run *Edit then delete* and then scan again. Older items often show up once newer ones are gone.
+
+## Notes and limits
+
+- **Rate limit:** Reddit allows about 100 requests per minute. The app reads Reddit's rate-limit headers and waits when needed. The default pause of 1000 ms between items is gentle. Lower it to go faster.
+- **Can't be edited:** link and image posts (they have no text body) and *archived* items (usually older than 6 months, depending on the subreddit). They can still be deleted. *Edit then delete* deletes them even when the edit fails.
+- **Password login with 2FA:** the token lasts about an hour and a 2FA code can't be reused, so long jobs work better with the OAuth button, which refreshes automatically.
+- **Security:** the server only listens on `127.0.0.1`. Tokens and passwords stay in server memory and are never written to disk. Backups in `backups/` contain your full content, so keep that folder private.
+- **Testing:** `REDDIT_WWW_BASE` and `REDDIT_OAUTH_BASE` can point the app at a fake Reddit API.
+
+## Files
+
+```
+server.js        HTTP server, Reddit OAuth, scan/edit/delete jobs, backups
+public/          the web UI (index.html, app.js, style.css)
+.env.example     configuration template
+backups/         created automatically; safety backups before each edit/delete
+```
