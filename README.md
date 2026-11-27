@@ -23,6 +23,8 @@ It has no dependencies. All you need is Node.js 18 or newer.
 ## 2. Configure and run
 
 ```bash
+git clone https://github.com/hivle/reddit-history-manager.git
+cd reddit-history-manager
 cp .env.example .env
 ```
 
