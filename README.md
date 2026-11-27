@@ -1,6 +1,42 @@
-# Reddit Cleaner
+# Reddit History Manager
 
-A self-hosted web app that logs into your Reddit account and lets you:
+Back up, mass-edit and mass-delete your own Reddit posts and comments.
+
+It comes in two versions:
+
+| | **Chrome extension** (recommended) | **Self-hosted web app** |
+|---|---|---|
+| Needs Reddit API keys | No, it uses your normal reddit.com login | Yes |
+| Needs Node.js / a terminal | No | Yes |
+| Folder | [`extension/`](extension) | repo root |
+
+## Chrome extension
+
+### Install
+
+1. Download this repo: green **Code** button, then **Download ZIP**. Unzip it.
+2. In Chrome, open `chrome://extensions`.
+3. Turn on **Developer mode** (top right).
+4. Click **Load unpacked** and pick the `extension` folder inside the unzipped repo.
+5. Optional: pin it with the puzzle-piece icon in the toolbar.
+
+It also works in Edge, Brave and other Chromium browsers.
+
+### Use
+
+1. Log in on [reddit.com](https://www.reddit.com) as usual.
+2. Click the extension icon. The app opens in a tab.
+3. **Scan**, filter, select, then **Back up** and/or **Edit / Delete**.
+
+Backups go to `Downloads/reddit-backups/`. Before every edit or delete, a backup of the affected items is saved there automatically. Keep the tab open while a job runs; closing it stops the job.
+
+The extension only talks to `www.reddit.com`. Nothing is sent anywhere else, and nothing is stored after you close the tab.
+
+---
+
+## Self-hosted web app
+
+A self-hosted version that logs into Reddit with API keys and lets you:
 
 - **Back up** all your posts and comments to JSON (every field Reddit returns) or CSV
 - **Mass-edit**: overwrite the text with your own message (`{random}` puts in random characters)
@@ -10,7 +46,7 @@ Filters: type, age ("older than N days"), max score, only these subreddits, neve
 
 It has no dependencies. All you need is Node.js 18 or newer.
 
-## 1. Get Reddit API credentials
+### 1. Get Reddit API credentials
 
 1. Go to <https://www.reddit.com/prefs/apps> → **create another app…**
 2. Pick a type:
@@ -20,7 +56,7 @@ It has no dependencies. All you need is Node.js 18 or newer.
 
 > **Heads-up:** Since Reddit's *Responsible Builder Policy* (Nov 2025), new API credentials may need Reddit's manual approval. If the create-app page sends you to a policy page, submit the access request it links to and describe this as a personal tool for managing your own content. Existing app credentials still work.
 
-## 2. Configure and run
+### 2. Configure and run
 
 ```bash
 git clone https://github.com/hivle/reddit-history-manager.git
@@ -36,7 +72,7 @@ npm start
 
 Open <http://localhost:8080>.
 
-## 3. Use it
+### 3. Use it
 
 1. **Log in**, either with the button (OAuth) or with username, password and an optional 2FA code.
 2. **Scan.** Reddit only lists your newest ~1000 posts and ~1000 comments. *Deep scan* merges several sort orders (new, top, controversial, hot, and several time ranges) to find many older items beyond that limit. Content Reddit no longer lists at all can't be reached through the API. If you need everything, request your full data export at <https://www.reddit.com/settings/data-request>.
@@ -56,6 +92,7 @@ To be thorough, run *Edit then delete* and then scan again. Older items often sh
 ## Files
 
 ```
+extension/       the Chrome extension (load this folder unpacked)
 server.js        HTTP server, Reddit OAuth, scan/edit/delete jobs, backups
 public/          the web UI (index.html, app.js, style.css)
 .env.example     configuration template

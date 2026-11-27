@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reddit History Manager</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Reddit History Manager</div>
+    <div id="userbox" class="userbox hidden">
+      <span id="username"></span>
+    </div>
+  </header>
+
+  <main>
+    <div id="alert" class="alert hidden"></div>
+
+    <!-- NOT LOGGED IN -->
+    <section id="loginView" class="hidden">
+      <div class="card narrow">
+        <h1>Log in to Reddit first</h1>
+        <p>This extension uses your normal reddit.com login in this browser, so no password or API key is needed here.</p>
+        <ol>
+          <li><a href="https://www.reddit.com/login" target="_blank" rel="noopener">Log in on reddit.com</a> in this browser.</li>
+          <li>Come back to this tab and click Retry.</li>
+        </ol>
+        <button id="retryBtn" class="btn primary block">Retry</button>
+      </div>
+    </section>
+
+    <!-- APP -->
+    <section id="appView" class="hidden">
+      <div class="grid">
+        <div class="card">
+          <h2>1. Scan your history</h2>
+          <div class="row wrap">
+            <label class="check"><input type="checkbox" id="scanPosts" checked> Posts</label>
+            <label class="check"><input type="checkbox" id="scanComments" checked> Comments</label>
+            <label class="check" title="Reddit listings stop at about 1000 items. Deep scan merges several sort orders to find older items past that limit.">
+              <input type="checkbox" id="scanDeep" checked> Deep scan (gets past the 1000-item limit)</label>
+          </div>
+          <button id="scanBtn" class="btn primary">Scan my account</button>
+        </div>
+
+        <div class="card">
+          <h2>2. Filter</h2>
+          <div class="filters">
+            <label>Type
+              <select id="fType"><option value="">All</option><option value="post">Posts</option><option value="comment">Comments</option></select>
+            </label>
+            <label>Older than (days)<input id="fOlder" type="number" min="0" placeholder="e.g. 30"></label>
+            <label>Score at most<input id="fMaxScore" type="number" placeholder="any"></label>
+            <label>Only subreddits<input id="fSubs" placeholder="pics, AskReddit"></label>
+            <label>Keep subreddits<input id="fKeep" placeholder="never touch these"></label>
+            <label>Text contains<input id="fText" placeholder="keyword"></label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row between wrap">
+          <h2>3. Pick items <span id="counts" class="muted small"></span></h2>
+          <div class="row wrap">
+            <label class="inline small">Show
+              <select id="pageSize"><option>50</option><option selected>100</option><option>250</option><option value="0">All</option></select></label>
+            <label class="check small"><input type="checkbox" id="fullText"> Full text</label>
+            <button id="selAll" class="btn ghost small">Select all filtered</button>
+            <button id="selNone" class="btn ghost small">Clear selection</button>
+          </div>
+        </div>
+        <div id="capNote" class="notice warn hidden"></div>
+        <div id="filterNote" class="notice hidden">
+          <span id="filterText"></span>
+          <button id="clearFilters" class="btn ghost small">Clear filters</button>
+        </div>
+        <div class="row between pager top">
+          <button class="btn ghost small" data-pg="-1">‹ Prev</button>
+          <span class="muted small pg-info"></span>
+          <button class="btn ghost small" data-pg="1">Next ›</button>
+        </div>
+        <div class="tablewrap" id="tableWrap">
+          <table>
+            <thead><tr>
+              <th class="cb"><input type="checkbox" id="pageCb" title="Select this page"></th>
+              <th>Type</th><th>Subreddit</th><th>Content</th><th class="num">Score</th><th>Date</th>
+            </tr></thead>
+            <tbody id="rows"><tr><td colspan="6" class="empty">Scan your account to see your posts and comments.</td></tr></tbody>
+          </table>
+        </div>
+        <div class="row between pager">
+          <button class="btn ghost small" data-pg="-1">‹ Prev</button>
+          <span class="muted small pg-info"></span>
+          <button class="btn ghost small" data-pg="1">Next ›</button>
+        </div>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h2>4a. Back up</h2>
+          <p class="muted small">Saves to your Downloads folder, in <code>reddit-backups/</code>. JSON keeps every field Reddit returns; CSV opens in a spreadsheet.</p>
+          <div class="row wrap">
+            <button class="btn" data-backup="json" data-scope="selected">Selected → JSON</button>
+            <button class="btn" data-backup="csv" data-scope="selected">Selected → CSV</button>
+            <button class="btn" data-backup="json" data-scope="all">Everything → JSON</button>
+            <button class="btn" data-backup="csv" data-scope="all">Everything → CSV</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>4b. Edit or delete selected</h2>
+          <label>Replacement text (for edits) — <code>{random}</code> inserts random characters
+            <textarea id="editText" rows="2">This content has been removed by the author.</textarea>
+          </label>
+          <label class="inline">Pause between requests
+            <input id="delay" type="number" min="0" max="60000" step="100" value="1000"> ms</label>
+          <div class="row wrap">
+            <button class="btn" data-action="edit">Edit</button>
+            <button class="btn danger" data-action="edit_delete">Edit, then delete</button>
+            <button class="btn danger" data-action="delete">Delete</button>
+          </div>
+          <p class="muted small">A backup of the affected items is always saved to <code>Downloads/reddit-backups/</code> first. Keep this tab open while it runs. Link posts and archived items can't be edited, only deleted.</p>
+        </div>
+      </div>
+
+      <div id="jobCard" class="card hidden">
+        <div class="row between">
+          <h2 id="jobTitle">Working…</h2>
+          <button id="cancelBtn" class="btn ghost small">Stop</button>
+        </div>
+        <div class="progress"><div id="bar"></div></div>
+        <div id="jobStats" class="muted small"></div>
+        <pre id="jobLog"></pre>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="confirmDlg">
+    <form method="dialog">
+      <h3 id="cTitle"></h3>
+      <p id="cBody"></p>
+      <label>Type <strong id="cWord"></strong> to confirm <input id="cInput" autocomplete="off"></label>
+      <div class="row end">
+        <button value="cancel" class="btn ghost">Cancel</button>
+        <button value="ok" id="cOk" class="btn danger" disabled>Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
