@@ -79,11 +79,24 @@
         <div class="row between wrap">
           <h2>3. Pick items <span id="counts" class="muted small"></span></h2>
           <div class="row wrap">
+            <label class="inline small">Show
+              <select id="pageSize"><option>50</option><option selected>100</option><option>250</option><option value="0">All</option></select></label>
+            <label class="check small"><input type="checkbox" id="fullText"> Full text</label>
             <button id="selAll" class="btn ghost small">Select all filtered</button>
             <button id="selNone" class="btn ghost small">Clear selection</button>
           </div>
         </div>
-        <div class="tablewrap">
+        <div id="capNote" class="notice warn hidden"></div>
+        <div id="filterNote" class="notice hidden">
+          <span id="filterText"></span>
+          <button id="clearFilters" class="btn ghost small">Clear filters</button>
+        </div>
+        <div class="row between pager top">
+          <button class="btn ghost small" data-pg="-1">‹ Prev</button>
+          <span class="muted small pg-info"></span>
+          <button class="btn ghost small" data-pg="1">Next ›</button>
+        </div>
+        <div class="tablewrap" id="tableWrap">
           <table>
             <thead><tr>
               <th class="cb"><input type="checkbox" id="pageCb" title="Select this page"></th>
@@ -93,9 +106,9 @@
           </table>
         </div>
         <div class="row between pager">
-          <button id="prevPg" class="btn ghost small">‹ Prev</button>
-          <span id="pgInfo" class="muted small"></span>
-          <button id="nextPg" class="btn ghost small">Next ›</button>
+          <button class="btn ghost small" data-pg="-1">‹ Prev</button>
+          <span class="muted small pg-info"></span>
+          <button class="btn ghost small" data-pg="1">Next ›</button>
         </div>
       </div>
 

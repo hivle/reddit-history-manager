@@ -1,6 +1,8 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
-const PAGE = 100;
+let scanInfo = null;
+let lastDone = -1;
+const pageSize = () => { const n = Number($('pageSize').value); return n > 0 ? n : Infinity; };
 let items = [];
 let filtered = [];
 const selected = new Set();
@@ -71,7 +73,9 @@ $('logoutBtn').addEventListener('click', async () => { await api('/api/logout', 
 
 // ---------------------------------------------------------------- items / filters
 async function loadItems() {
-  items = (await api('/api/items')).items.sort((a, b) => b.created - a.created);
+  const data = await api('/api/items');
+  items = data.items.sort((a, b) => b.created - a.created);
+  scanInfo = data.scan;
   const ids = new Set(items.map((i) => i.id));
   for (const id of [...selected]) if (!ids.has(id)) selected.delete(id);
   applyFilters();
@@ -92,34 +96,56 @@ function applyFilters() {
     (!only.length || only.includes(it.subreddit.toLowerCase())) &&
     (!keep.includes(it.subreddit.toLowerCase())) &&
     (!text || (it.title + ' ' + it.body).toLowerCase().includes(text)));
-  page = Math.min(page, Math.max(0, Math.ceil(filtered.length / PAGE) - 1));
+  page = Math.min(page, Math.max(0, Math.ceil(filtered.length / pageSize()) - 1));
   render();
 }
 
 ['fType', 'fOlder', 'fMaxScore', 'fSubs', 'fKeep', 'fText'].forEach((id) => $(id).addEventListener('input', () => { page = 0; applyFilters(); }));
 
+function pageRows() {
+  const size = pageSize();
+  return size === Infinity ? filtered : filtered.slice(page * size, page * size + size);
+}
+
 function render() {
-  const rows = filtered.slice(page * PAGE, page * PAGE + PAGE);
+  const size = pageSize();
+  const rows = pageRows();
   const posts = items.filter((i) => i.kind === 'post').length;
   $('counts').textContent = items.length
     ? `${items.length} total (${posts} posts, ${items.length - posts} comments) · ${filtered.length} match · ${selected.size} selected`
+    : '';
+
+  const hidden = items.length - filtered.length;
+  $('filterNote').classList.toggle('hidden', hidden === 0);
+  $('filterText').textContent = `Filters are hiding ${hidden} of ${items.length} items.`;
+
+  const capped = scanInfo && scanInfo.capped && scanInfo.capped.length ? scanInfo.capped.join(' and ') : '';
+  $('capNote').classList.toggle('hidden', !capped);
+  $('capNote').textContent = capped
+    ? `Reddit only lists about 1000 of your ${capped}, so some older ones may be missing here.` +
+      (scanInfo.deep ? '' : ' Turn on Deep scan to find more.') +
+      ' Tip: delete what you see, then scan again — older items move up into the list.'
     : '';
   $('rows').innerHTML = rows.length ? rows.map((it) => `
     <tr class="${selected.has(it.id) ? 'sel' : ''}" data-id="${esc(it.id)}">
       <td class="cb"><input type="checkbox" ${selected.has(it.id) ? 'checked' : ''}></td>
       <td>${it.kind === 'post' ? 'Post' : 'Comment'}${it.archived ? '<span class="tag" title="Archived: can be deleted but not edited">archived</span>' : ''}${it.kind === 'post' && !it.isSelf ? '<span class="tag">link</span>' : ''}</td>
       <td class="nowrap">r/${esc(it.subreddit)}</td>
-      <td class="content"><a href="${esc(it.permalink)}" target="_blank" rel="noopener">
+      <td class="content"><a href="${esc(it.permalink)}" target="_blank" rel="noopener" title="Open on Reddit">
         ${it.title ? `<div class="t">${it.kind === 'comment' ? 'on: ' : ''}${esc(it.title)}</div>` : ''}
         <div class="b">${esc(it.body || it.url || '')}</div></a></td>
       <td class="num">${it.score}</td>
       <td class="nowrap">${new Date(it.created * 1000).toLocaleDateString()}</td>
     </tr>`).join('')
     : `<tr><td colspan="6" class="empty">${items.length ? 'Nothing matches these filters.' : 'Scan your account to see your posts and comments.'}</td></tr>`;
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE));
-  $('pgInfo').textContent = `Page ${page + 1} of ${pages}`;
-  $('prevPg').disabled = page === 0;
-  $('nextPg').disabled = page >= pages - 1;
+  const pages = Math.max(1, Math.ceil(filtered.length / size));
+  const start = size === Infinity ? 0 : page * size;
+  const info = `Showing ${filtered.length ? start + 1 : 0}–${start + rows.length} of ${filtered.length}` + (pages > 1 ? ` · page ${page + 1} of ${pages}` : '');
+  document.querySelectorAll('.pg-info').forEach((el) => { el.textContent = info; });
+  document.querySelectorAll('[data-pg]').forEach((b) => {
+    b.disabled = b.dataset.pg === '-1' ? page === 0 : page >= pages - 1;
+    b.classList.toggle('hidden', pages <= 1);
+  });
   $('pageCb').checked = rows.length > 0 && rows.every((r) => selected.has(r.id));
 }
 
@@ -131,13 +157,20 @@ $('rows').addEventListener('click', (e) => {
   render();
 });
 $('pageCb').addEventListener('change', (e) => {
-  for (const it of filtered.slice(page * PAGE, page * PAGE + PAGE)) e.target.checked ? selected.add(it.id) : selected.delete(it.id);
+  for (const it of pageRows()) e.target.checked ? selected.add(it.id) : selected.delete(it.id);
   render();
 });
 $('selAll').addEventListener('click', () => { filtered.forEach((i) => selected.add(i.id)); render(); });
 $('selNone').addEventListener('click', () => { selected.clear(); render(); });
-$('prevPg').addEventListener('click', () => { page--; render(); });
-$('nextPg').addEventListener('click', () => { page++; render(); });
+document.querySelectorAll('[data-pg]').forEach((b) => b.addEventListener('click', () => { page += Number(b.dataset.pg); render(); }));
+$('pageSize').addEventListener('change', () => { page = 0; render(); });
+$('fullText').addEventListener('change', (e) => $('tableWrap').classList.toggle('full', e.target.checked));
+$('clearFilters').addEventListener('click', () => {
+  ['fOlder', 'fMaxScore', 'fSubs', 'fKeep', 'fText'].forEach((id) => { $(id).value = ''; });
+  $('fType').value = '';
+  page = 0;
+  applyFilters();
+});
 
 // ---------------------------------------------------------------- scan
 $('scanBtn').addEventListener('click', async () => {
@@ -235,8 +268,9 @@ function startPolling() {
           await loadItems();
           showAlert(job.type === 'scan' ? `Scan complete: ${items.length} items found.` : `Done: ${job.ok} ok, ${job.failed} failed, ${job.skipped} skipped.`, job.failed === 0 && job.status !== 'error');
         }
-      } else if (job.type !== 'scan' && job.done % 10 === 0) {
-        loadItems();
+      } else if (job.type !== 'scan' && job.done !== lastDone) {
+        lastDone = job.done;
+        await loadItems();
       }
     } catch (e) { clearInterval(pollTimer); showAlert(e.message); }
   }, 1000);

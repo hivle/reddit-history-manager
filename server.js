@@ -264,27 +264,34 @@ async function runScan(s, job, { posts, comments, deep }) {
     : [['new']];
   job.total = sources.length * sorts.length;
   const found = new Map();
+  const capped = new Set();
 
   for (const src of sources) {
     for (const [sort, t] of sorts) {
       if (job.cancel) return;
-      let after = null, pages = 0, before = found.size;
+      let after = null, pages = 0, before = found.size, listed = 0;
       do {
         const data = await reddit(s, 'GET', `/user/${encodeURIComponent(s.user.name)}/${src}`, {
           limit: 100, sort, t, after, raw_json: 1,
         });
         const children = (data.data && data.data.children) || [];
         for (const c of children) if (!found.has(c.data.name)) found.set(c.data.name, normalize(c));
+        listed += children.length;
         after = data.data && data.data.after;
         pages++;
         job.found = found.size;
       } while (after && pages < 12 && !job.cancel);
+      // Reddit stops every listing at ~1000 items; hitting that means older items may be hidden.
+      if (listed >= 990) capped.add(src === 'submitted' ? 'posts' : 'comments');
       job.done++;
       job.ok++;
-      logJob(job, `${src} sorted by ${sort}${t ? '/' + t : ''}: +${found.size - before} new (total ${found.size})`);
+      logJob(job, `${src} sorted by ${sort}${t ? '/' + t : ''}: ${listed} listed, +${found.size - before} new (total ${found.size})`);
     }
   }
+  if (job.cancel) return;
   s.items = found;
+  s.scanInfo = { at: Date.now(), capped: [...capped], deep: !!deep };
+  if (capped.size) logJob(job, `Reddit's 1000-item listing limit was reached for ${[...capped].join(' and ')} — some older items may not be listed.`);
 }
 
 function randomText(len = 24) {
@@ -393,7 +400,7 @@ async function handleApi(req, res, s, url) {
 
     case 'GET /api/items':
       needUser();
-      return send(res, 200, { items: [...s.items.values()].map(publicItem) });
+      return send(res, 200, { items: [...s.items.values()].map(publicItem), scan: s.scanInfo || null });
 
     case 'POST /api/scan': {
       needUser();
