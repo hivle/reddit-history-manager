@@ -77,3 +77,10 @@ td.nowrap { white-space: nowrap; }
 
 dialog { border: 1px solid var(--border); border-radius: 10px; background: var(--card); color: var(--text); max-width: 420px; width: calc(100% - 32px); }
 dialog::backdrop { background: rgba(0,0,0,.5); }
+
+.opts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.opts label.check { align-items: flex-start; }
+.opts input[type=checkbox] { margin-top: 4px; }
+.threadurl { margin-top: 14px; }
+.threadurl .row { margin-top: 4px; }
+.threadurl input { margin: 0; flex: 1; min-width: 0; }

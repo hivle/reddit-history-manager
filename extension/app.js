@@ -88,27 +88,9 @@ function normalize(child) {
 
 // ---------------------------------------------------------------- backups
 
-function csvEscape(v) {
-  const s = v === undefined || v === null ? '' : String(v);
-  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-
-function toCSV(arr) {
-  const cols = ['id', 'kind', 'subreddit', 'created_iso', 'score', 'title', 'body', 'url', 'permalink', 'edited', 'archived'];
-  const lines = [cols.join(',')];
-  for (const it of arr) {
-    lines.push([it.id, it.kind, it.subreddit, new Date(it.created * 1000).toISOString(), it.score,
-      it.title, it.body, it.url, it.permalink, it.edited ? 'yes' : '', it.archived ? 'yes' : ''].map(csvEscape).join(','));
-  }
-  return '﻿' + lines.join('\r\n');
-}
-
-function toJSON(arr) {
-  return JSON.stringify({ exportedAt: new Date().toISOString(), user: me.name, count: arr.length, items: arr }, null, 2);
-}
-
 async function saveFile(filename, content, type) {
-  const url = URL.createObjectURL(new Blob([content], { type }));
+  const blob = content instanceof Blob ? content : new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
   try {
     if (chrome.downloads && chrome.downloads.download) {
       await chrome.downloads.download({ url, filename: `reddit-backups/${filename}`, saveAs: false, conflictAction: 'uniquify' });
@@ -117,18 +99,22 @@ async function saveFile(filename, content, type) {
       document.body.appendChild(a); a.click(); a.remove();
     }
   } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    setTimeout(() => URL.revokeObjectURL(url), 120_000);
   }
 }
 
-async function saveBackup(arr, label, formats = ['json', 'csv']) {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const base = `${me.name}-${label}-${stamp}`.replace(/[^\w.-]/g, '_');
-  for (const f of formats) {
-    if (f === 'json') await saveFile(base + '.json', toJSON(arr), 'application/json');
-    else await saveFile(base + '.csv', toCSV(arr), 'text/csv');
-  }
-  return base;
+const backupOpts = () => ({ media: $('bkMedia').checked, context: $('bkContext').checked, threads: $('bkThreads').checked });
+
+// Runs a backup inside the current job, showing each phase in the progress bar.
+async function backupInJob(j, arr, label, extraThreads = []) {
+  const res = await buildBackup(arr, label, backupOpts(), (text, done, total) => {
+    j.phase = { text, done, total };
+    renderJob();
+  }, extraThreads);
+  j.phase = null;
+  logJob(`Saved backup to Downloads/reddit-backups/${res.name} (${arr.length} items, ${res.mediaCount} media files, ${res.threadCount} threads)`);
+  if (res.warnings.length) logJob(`${res.warnings.length} warning(s): ${res.warnings.slice(0, 3).join(' · ')}${res.warnings.length > 3 ? ' … (see warnings.txt in the zip)' : ''}`);
+  return res;
 }
 
 // ---------------------------------------------------------------- jobs
@@ -153,13 +139,21 @@ async function runJob(type, total, fn) {
     job.status = job.cancel ? 'cancelled' : 'done';
   } catch (e) {
     job.status = 'error';
+    job.error = e.message;
     logJob('ERROR: ' + e.message);
   }
-  logJob(type === 'scan'
+  job.phase = null;
+  renderJob();
+  if (type !== 'backup') logJob(type === 'scan'
     ? `Finished: ${items.size} items found.`
     : `Finished: ${job.ok} ok, ${job.failed} failed, ${job.skipped} skipped.`);
   setList();
-  if (type === 'scan') showAlert(`Scan ${job.status === 'done' ? 'complete' : job.status}: ${items.size} items found.`, job.status === 'done');
+  if (job.status === 'error') {
+    showAlert(type === 'scan' || type === 'backup'
+      ? `Stopped: ${job.error}`
+      : `Stopped: ${job.error}. ${job.ok ? `${job.ok} item(s) were changed before the error.` : 'Nothing was changed.'}`);
+  } else if (type === 'scan') showAlert(`Scan ${job.status === 'done' ? 'complete' : job.status}: ${items.size} items found.`, job.status === 'done');
+  else if (type === 'backup') showAlert(job.status === 'done' ? 'Backup saved to Downloads/reddit-backups/' : `Backup ${job.status}.`, job.status === 'done');
   else showAlert(`Done: ${job.ok} ok, ${job.failed} failed, ${job.skipped} skipped.`, job.failed === 0 && job.status !== 'error');
 }
 
@@ -353,16 +347,20 @@ function render() {
   $('pageCb').checked = rows.length > 0 && rows.every((r) => selected.has(r.id));
 }
 
-const JOB_NAMES = { scan: 'Scanning', edit: 'Editing', delete: 'Deleting', edit_delete: 'Editing & deleting' };
+const JOB_NAMES = { backup: 'Backing up', scan: 'Scanning', edit: 'Editing', delete: 'Deleting', edit_delete: 'Editing & deleting' };
 
 function renderJob() {
   if (!job) return;
   $('jobCard').classList.remove('hidden');
   const running = job.status === 'running';
   $('jobTitle').textContent = `${JOB_NAMES[job.type]} — ${running ? 'in progress' : job.status}`;
-  const pct = job.total ? Math.round((job.done / job.total) * 100) : running ? 5 : 100;
+  const ph = running && job.phase;
+  const pct = ph ? (ph.total ? Math.round((ph.done / ph.total) * 100) : 5)
+    : job.total ? Math.round((job.done / job.total) * 100) : running ? 5 : 100;
   $('bar').style.width = pct + '%';
-  $('jobStats').textContent = job.type === 'scan'
+  $('jobStats').textContent = ph ? `${ph.text}… ${ph.done}/${ph.total}`
+    : job.type === 'backup' ? job.status
+    : job.type === 'scan'
     ? `${job.done}/${job.total || '?'} listings · ${job.found} items found`
     : `${job.done}/${job.total} processed · ${job.ok} ok · ${job.failed} failed · ${job.skipped} skipped`;
   const log = $('jobLog');
@@ -370,7 +368,7 @@ function renderJob() {
   log.textContent = job.log.join('\n');
   if (stick) log.scrollTop = log.scrollHeight;
   $('cancelBtn').classList.toggle('hidden', !running);
-  document.querySelectorAll('[data-action], #scanBtn').forEach((b) => { b.disabled = running; });
+  document.querySelectorAll('[data-action], [data-backup], #scanBtn, #threadBtn').forEach((b) => { b.disabled = running; });
 }
 
 function confirmWord(title, body, word) {
@@ -422,16 +420,25 @@ $('scanBtn').addEventListener('click', () => {
   runJob('scan', 0, (j) => runScan(j, opts));
 });
 
-document.querySelectorAll('[data-backup]').forEach((btn) => btn.addEventListener('click', async () => {
+document.querySelectorAll('[data-backup]').forEach((btn) => btn.addEventListener('click', () => {
   if (!items.size) return showAlert('Scan your account first.');
-  const scope = btn.dataset.scope;
+  const scope = btn.dataset.backup;
   if (scope === 'selected' && !selected.size) return showAlert('Select some items first.');
   const arr = scope === 'selected' ? [...selected].map((id) => items.get(id)).filter(Boolean) : list;
-  try {
-    const name = await saveBackup(arr, scope === 'selected' ? 'selected' : 'all', [btn.dataset.backup]);
-    showAlert(`Saved ${arr.length} items to Downloads/reddit-backups/${name}.${btn.dataset.backup}`, true);
-  } catch (e) { showAlert('Backup failed: ' + e.message); }
+  runJob('backup', 0, (j) => backupInJob(j, arr, scope === 'selected' ? 'selected' : 'all'));
 }));
+
+$('threadBtn').addEventListener('click', () => {
+  const m = $('threadUrl').value.match(/(?:comments\/|redd\.it\/)([a-z0-9]+)/i);
+  if (!m) return showAlert('Paste a Reddit post link, like https://www.reddit.com/r/sub/comments/abc123/title/');
+  runJob('backup', 0, (j) => backupInJob(j, [], 'thread-' + m[1], ['t3_' + m[1].toLowerCase()]));
+});
+
+// Remember backup options between visits.
+['bkMedia', 'bkContext', 'bkThreads'].forEach((id) => {
+  try { const v = localStorage.getItem(id); if (v !== null) $(id).checked = v === '1'; } catch {}
+  $(id).addEventListener('change', () => { try { localStorage.setItem(id, $(id).checked ? '1' : '0'); } catch {} });
+});
 
 const ACTIONS = {
   edit: { word: 'EDIT', verb: 'overwrite the text of' },
@@ -453,8 +460,8 @@ document.querySelectorAll('[data-action]').forEach((btn) => btn.addEventListener
   const delayMs = Math.min(Math.max(Number($('delay').value) || 0, 0), 60_000);
   runJob(action, n, async (j) => {
     // Safety net: always save the originals before changing anything.
-    const name = await saveBackup(ids.map((id) => items.get(id)).filter(Boolean), action);
-    logJob(`Saved safety backup to Downloads/reddit-backups/${name}.json and .csv`);
+    // If the backup fails, the error stops the job before anything is changed.
+    await backupInJob(j, ids.map((id) => items.get(id)).filter(Boolean), action);
     await runAction(j, { action, ids, text, delayMs });
   });
 }));

@@ -28,9 +28,22 @@ It also works in Edge, Brave and other Chromium browsers.
 2. Click the extension icon. The app opens in a tab.
 3. **Scan**, filter, select, then **Back up** and/or **Edit / Delete**.
 
-Backups go to `Downloads/reddit-backups/`. Before every edit or delete, a backup of the affected items is saved there automatically. Keep the tab open while a job runs; closing it stops the job.
+Keep the tab open while a job runs; closing it stops the job.
 
-The extension only talks to `www.reddit.com`. Nothing is sent anywhere else, and nothing is stored after you close the tab.
+### Backups
+
+Each backup is one `.zip` in `Downloads/reddit-backups/`. Unzip it and open **`index.html`** to read everything offline. You choose what goes in:
+
+- **Images & videos.** The actual files go in `media/`: your image posts, galleries, images in comments, and the images and videos in posts you commented on. Reddit videos are saved without sound, because Reddit stores the audio separately. Media hosted outside Reddit and Imgur is kept as a link only.
+- **What each comment replied to.** The post and the parent comment are shown above each of your comments.
+- **Whole threads.** Every comment on each post goes in `threads/`, nested like on Reddit, with your comments highlighted. Very large threads are capped at about 2000 comments.
+- **Save any thread by link.** Paste any Reddit post URL to archive that post and its comments, even if it isn't yours.
+
+Every zip also has `backup.json` (all data) and `backup.csv` (for spreadsheets).
+
+Before every edit or delete, a backup of the affected items is saved automatically with the options you picked. If that backup fails, nothing is changed.
+
+The extension only talks to Reddit (and Imgur, to download images). Nothing is sent anywhere else, and nothing is stored after you close the tab except your backup files.
 
 ---
 

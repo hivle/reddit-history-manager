@@ -99,13 +99,20 @@
       <div class="grid">
         <div class="card">
           <h2>4a. Back up</h2>
-          <p class="muted small">Saves to your Downloads folder, in <code>reddit-backups/</code>. JSON keeps every field Reddit returns; CSV opens in a spreadsheet.</p>
-          <div class="row wrap">
-            <button class="btn" data-backup="json" data-scope="selected">Selected → JSON</button>
-            <button class="btn" data-backup="csv" data-scope="selected">Selected → CSV</button>
-            <button class="btn" data-backup="json" data-scope="all">Everything → JSON</button>
-            <button class="btn" data-backup="csv" data-scope="all">Everything → CSV</button>
+          <p class="muted small">Saves one <code>.zip</code> to <code>Downloads/reddit-backups/</code>. Open <code>index.html</code> inside it to read everything offline. It also has JSON and CSV files.</p>
+          <div class="opts">
+            <label class="check"><input type="checkbox" id="bkMedia" checked> Images &amp; videos (actual files, not just links)</label>
+            <label class="check"><input type="checkbox" id="bkContext" checked> What each comment replied to (the post + parent comment)</label>
+            <label class="check"><input type="checkbox" id="bkThreads"> Whole threads: every comment on each post (slower)</label>
           </div>
+          <div class="row wrap">
+            <button class="btn" data-backup="selected">Back up selected</button>
+            <button class="btn" data-backup="all">Back up everything</button>
+          </div>
+          <label class="threadurl">Save any thread by link
+            <span class="row"><input id="threadUrl" placeholder="https://www.reddit.com/r/…/comments/…"><button id="threadBtn" class="btn">Save thread</button></span>
+          </label>
+          <p class="muted small">These options also apply to the automatic backup made before edits and deletes.</p>
         </div>
 
         <div class="card">
@@ -120,7 +127,7 @@
             <button class="btn danger" data-action="edit_delete">Edit, then delete</button>
             <button class="btn danger" data-action="delete">Delete</button>
           </div>
-          <p class="muted small">A backup of the affected items is always saved to <code>Downloads/reddit-backups/</code> first. Keep this tab open while it runs. Link posts and archived items can't be edited, only deleted.</p>
+          <p class="muted small">A backup of the affected items (with the options on the left) is always saved to <code>Downloads/reddit-backups/</code> first; if it fails, nothing is changed. Keep this tab open while it runs. Link posts and archived items can't be edited, only deleted.</p>
         </div>
       </div>
 
@@ -149,5 +156,6 @@
   </dialog>
 
   <script src="app.js"></script>
+  <script src="backup.js"></script>
 </body>
 </html>
