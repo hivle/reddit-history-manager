@@ -1,12 +1,16 @@
 'use strict';
-// Reddit Cleaner — self-hosted web app to back up, mass-edit and mass-delete
+// Reddit History Manager — self-hosted web app to back up, mass-edit and mass-delete
 // your own Reddit posts and comments through the official Reddit OAuth API.
-// Zero dependencies: needs Node.js 18+ (built-in fetch).
+// Zero dependencies: needs Node.js 18+ (built-in fetch). Backups are built by the same
+// engine as the Chrome extension (extension/backup.js) and saved in the backups/ folder.
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
+const BackupKit = require('./extension/backup.js');
 
 loadEnvFile(path.join(__dirname, '.env'));
 
@@ -15,12 +19,14 @@ const HOST = process.env.HOST || '127.0.0.1';
 const CLIENT_ID = process.env.REDDIT_CLIENT_ID || '';
 const CLIENT_SECRET = process.env.REDDIT_CLIENT_SECRET || '';
 const REDIRECT_URI = process.env.REDDIT_REDIRECT_URI || `http://localhost:${PORT}/auth/callback`;
-const USER_AGENT = process.env.REDDIT_USER_AGENT || 'web:reddit-cleaner:1.0.0 (self-hosted personal tool)';
+const USER_AGENT = process.env.REDDIT_USER_AGENT || 'web:reddit-history-manager:1.2.0 (self-hosted personal tool)';
 const WWW = process.env.REDDIT_WWW_BASE || 'https://www.reddit.com';
 const OAUTH = process.env.REDDIT_OAUTH_BASE || 'https://oauth.reddit.com';
 const SCOPES = 'identity history read edit';
-const BACKUP_DIR = path.join(__dirname, 'backups');
+const BACKUP_DIR = process.env.BACKUP_DIR || path.join(__dirname, 'backups');
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const MAX_MEDIA_FILE = 200 * 1024 * 1024;
+const FORMAT_NAMES = { html: 'web page', zip: 'ZIP archive', csv: 'spreadsheet', json: 'data file' };
 
 // ---------------------------------------------------------------- utilities
 
@@ -37,15 +43,17 @@ function loadEnvFile(file) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const randomId = (n = 16) => crypto.randomBytes(n).toString('hex');
+const cancelError = () => Object.assign(new Error('Stopped'), { cancelled: true });
 
 function send(res, status, body, headers = {}) {
-  const isBuf = Buffer.isBuffer(body) || typeof body === 'string';
+  const isText = Buffer.isBuffer(body) || typeof body === 'string';
   res.writeHead(status, {
-    'Content-Type': isBuf ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8',
+    'Content-Type': isText ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
     ...headers,
   });
-  res.end(isBuf ? body : JSON.stringify(body));
+  res.end(isText ? body : JSON.stringify(body));
 }
 
 function readBody(req, limit = 20 * 1024 * 1024) {
@@ -54,8 +62,7 @@ function readBody(req, limit = 20 * 1024 * 1024) {
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > limit) { reject(new Error('Request body too large')); req.destroy(); }
-      else chunks.push(c);
+      if (size > limit) { reject(new Error('Request body too large')); req.destroy(); } else chunks.push(c);
     });
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
@@ -70,47 +77,128 @@ function parseCookies(req) {
   const out = {};
   for (const part of (req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) {
+      try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); } catch {}
+    }
   }
   return out;
 }
 
 // ---------------------------------------------------------------- sessions
-// In-memory, single-process. Tokens never leave the server.
+// In memory, single process. Tokens never leave the server.
 
 const sessions = new Map();
 
 function getSession(req, res) {
   const sid = parseCookies(req).rc_sid;
-  if (sid && sessions.has(sid)) return sessions.get(sid);
-  const s = { id: randomId(), auth: null, user: null, items: new Map(), job: null, oauthState: null };
-  sessions.set(s.id, s);
-  res.setHeader('Set-Cookie', `rc_sid=${s.id}; HttpOnly; SameSite=Lax; Path=/`);
+  let s = sid && sessions.get(sid);
+  if (!s) {
+    s = { id: randomId(), auth: null, user: null, items: new Map(), scanInfo: null, job: null, oauthState: null };
+    sessions.set(s.id, s);
+    res.setHeader('Set-Cookie', `rc_sid=${s.id}; HttpOnly; SameSite=Lax; Path=/`);
+  }
+  s.lastSeen = Date.now();
   return s;
+}
+
+// Forget sessions nobody has used for a while (logged-out ones after an hour, others after a week).
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of sessions) {
+    const idle = now - s.lastSeen;
+    if (s.job && s.job.status === 'running') continue;
+    if (idle > (s.user ? 7 * 86400e3 : 3600e3)) sessions.delete(id);
+  }
+}, 600e3).unref();
+
+// ---------------------------------------------------------------- jobs (one at a time per session)
+
+function newJob(s, type, total) {
+  s.job = {
+    id: randomId(6), type, status: 'running', total, done: 0, ok: 0, failed: 0, skipped: 0, found: 0,
+    log: [], logSeq: 0, cancel: false, note: '', phase: null, files: [], removed: [], startedAt: Date.now(),
+  };
+  return s.job;
+}
+
+function logJob(job, msg) {
+  job.logSeq++;
+  job.log.push(`[${new Date().toLocaleTimeString()}] ${msg}`);
+  if (job.log.length > 1000) job.log.splice(0, job.log.length - 1000);
+}
+
+const note = (job, msg) => { if (job) job.note = msg; };
+
+// A wait that ends early when the user presses Stop.
+async function pause(job, ms) {
+  const end = Date.now() + ms;
+  while (!(job && job.cancel)) {
+    const left = end - Date.now();
+    if (left <= 0) return;
+    await sleep(Math.min(left, 400));
+  }
 }
 
 // ---------------------------------------------------------------- Reddit API
 
-const rate = { remaining: 100, resetAt: 0 };
+const rate = {
+  nextAt: 0,        // earliest time the next request may start
+  lastAt: 0,        // when the last request started
+  slow: 1,          // multiplies the pause between changes after rate limiting; eases back to 1
+  remaining: null,  // x-ratelimit-remaining: requests left in Reddit's current window
+  limit: 0,         // requests allowed per window (remaining + used)
+  resetAt: 0,       // when Reddit's rate-limit window resets
+};
+const MIN_GAP = 120;          // ms between any two requests to Reddit
+const MIN_WRITE_GAP = 500;    // ms between two edits/deletes, whatever the pause setting says
+const MAX_TEXT = 10000;       // Reddit's limit for a comment
+
+// Reddit's answer to traffic it doesn't trust (VPNs, proxies, cloud servers): an HTML 403 page.
+const BLOCK_PAGE = /blocked by network security|use your developer token/i;
+const blockedError = () => Object.assign(new Error(
+  'Reddit blocked this request as suspicious ("blocked by network security"). This happens when this app runs behind a VPN or proxy, or on a cloud server. Run it on your own computer with any VPN or proxy turned off, or use the Chrome extension instead.'), { auth: true, blocked: true });
+// Wrong app keys, or Reddit has switched off API access for this app (its public Data API is
+// being closed down: no new access from November 2026, unregistered apps removed from January 2027).
+const APP_REFUSED = 'Reddit refused this app\'s keys. Check REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET in .env (see README.md). If they are right, Reddit has probably turned off API access for this app — Reddit is closing its public Data API in 2027. The Chrome extension doesn\'t need API access: use it instead.';
 
 function basicAuth() {
   return 'Basic ' + Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString('base64');
 }
 
 async function tokenRequest(params) {
-  const res = await fetch(`${WWW}/api/v1/access_token`, {
-    method: 'POST',
-    headers: {
-      Authorization: basicAuth(),
-      'User-Agent': USER_AGENT,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams(params),
-  });
-  const text = await res.text();
+  let res;
+  let text;
+  try {
+    res = await fetch(`${WWW}/api/v1/access_token`, {
+      method: 'POST',
+      headers: { Authorization: basicAuth(), 'User-Agent': USER_AGENT, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params),
+      signal: AbortSignal.timeout(30000),
+    });
+    text = await res.text();
+  } catch (e) {
+    throw new Error(`Could not reach Reddit to log in (${e.message}). Check your internet connection, then try again.`);
+  }
   let data;
-  try { data = JSON.parse(text); } catch { throw new Error(`Token endpoint returned HTTP ${res.status}: ${text.slice(0, 200)}`); }
-  if (!res.ok || data.error) throw new Error(`Reddit login failed: ${data.error || res.status}${data.error_description ? ' – ' + data.error_description : ''}`);
+  try {
+    data = JSON.parse(text);
+  } catch {
+    if (BLOCK_PAGE.test(text)) throw blockedError();
+    if (res.status === 401 || res.status === 403) throw Object.assign(new Error(APP_REFUSED), { auth: true });
+    throw Object.assign(new Error(`Reddit's login page answered HTTP ${res.status}: ${text.replace(/\s+/g, ' ').slice(0, 200)}`), { auth: true });
+  }
+  if (!res.ok || data.error) {
+    const grant = params.grant_type;
+    let err = `Reddit login failed: ${data.error || 'HTTP ' + res.status}${data.error_description ? ' – ' + data.error_description : ''}`;
+    if (data.error === 'invalid_client' || data.error === 'unauthorized_client' || res.status === 401 || res.status === 403) {
+      err = APP_REFUSED;
+    } else if (data.error === 'invalid_grant' || res.status === 400) {
+      if (grant === 'password') err = 'Reddit didn\'t accept the login: wrong username or password, or the 2FA code has expired (log in again with a fresh code).';
+      else if (grant === 'refresh_token') err = 'Reddit no longer accepts this login (access was removed or has run out). Log out, then log in again.';
+      else err = 'Reddit didn\'t accept the login. Please try logging in again.';
+    }
+    throw Object.assign(new Error(err), { auth: true });
+  }
   return data;
 }
 
@@ -121,75 +209,189 @@ function applyToken(s, data) {
 }
 
 async function ensureToken(s) {
-  if (!s.auth) throw Object.assign(new Error('Not logged in'), { status: 401 });
+  if (!s.auth) throw Object.assign(new Error('Not logged in'), { status: 401, auth: true });
   if (s.auth.access && Date.now() < s.auth.expiresAt) return;
   if (s.auth.mode === 'oauth' && s.auth.refresh) {
     applyToken(s, await tokenRequest({ grant_type: 'refresh_token', refresh_token: s.auth.refresh }));
   } else if (s.auth.mode === 'password') {
-    // A 2FA code can't be reused, so a 2FA password session needs a fresh login after ~1 hour.
+    // A 2FA code can't be reused, so a 2FA password session needs a fresh login after about an hour.
     applyToken(s, await tokenRequest({ grant_type: 'password', username: s.auth.username, password: s.auth.password }));
   } else {
-    throw Object.assign(new Error('Session expired, please log in again'), { status: 401 });
+    throw Object.assign(new Error('Your Reddit login has expired. Log in again.'), { status: 401, auth: true });
   }
 }
 
-async function reddit(s, method, pathname, params = {}, attempt = 0) {
-  await ensureToken(s);
-
-  // Respect Reddit's rate limit headers (~100 requests/minute per OAuth client).
-  if (rate.remaining < 2 && Date.now() < rate.resetAt) await sleep(rate.resetAt - Date.now() + 500);
-
-  const url = new URL(OAUTH + pathname);
-  let body;
-  if (method === 'GET') {
-    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) url.searchParams.set(k, v);
-  } else {
-    body = new URLSearchParams(params);
+function readRate(h) {
+  const rem = parseFloat(h.get('x-ratelimit-remaining'));
+  const used = parseFloat(h.get('x-ratelimit-used'));
+  const reset = parseFloat(h.get('x-ratelimit-reset'));
+  if (!Number.isNaN(rem)) {
+    rate.remaining = rem;
+    rate.limit = Math.max(rate.limit, rem + (Number.isNaN(used) ? 0 : used));
   }
-  const res = await fetch(url, {
-    method,
-    headers: {
-      Authorization: `bearer ${s.auth.access}`,
-      'User-Agent': USER_AGENT,
-      ...(body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
-    },
-    body,
-  });
-
-  const rem = parseFloat(res.headers.get('x-ratelimit-remaining'));
-  const reset = parseFloat(res.headers.get('x-ratelimit-reset'));
-  if (!Number.isNaN(rem)) rate.remaining = rem;
   if (!Number.isNaN(reset)) rate.resetAt = Date.now() + reset * 1000;
+}
 
-  if (res.status === 401 && attempt < 1) { s.auth.expiresAt = 0; return reddit(s, method, pathname, params, attempt + 1); }
-  if ((res.status === 429 || res.status >= 500) && attempt < 5) {
-    const wait = res.status === 429 ? Math.max((reset || 10) * 1000, 2000) : 2000 * 2 ** attempt;
-    await sleep(wait);
-    return reddit(s, method, pathname, params, attempt + 1);
+async function waitForTurn(job) {
+  const now = Date.now();
+  let wait = rate.nextAt - now;
+  if (rate.remaining !== null && rate.resetAt > now) {
+    const left = rate.resetAt - now;
+    if (rate.remaining < 1) wait = Math.max(wait, left + 500);
+    // Once most of Reddit's allowance for this window is used up, spread the rest evenly over
+    // the time that's left, so progress slows down a little instead of stopping for minutes.
+    else if (rate.remaining < rate.limit * 0.25) wait = Math.max(wait, left / rate.remaining - (now - rate.lastAt));
   }
-  const text = await res.text();
-  if (!res.ok) throw new Error(`Reddit API ${method} ${pathname} → HTTP ${res.status}: ${text.slice(0, 200)}`);
-  try { return text ? JSON.parse(text) : {}; } catch { return {}; }
+  if (wait > 0) {
+    if (wait > 2500) note(job, `Waiting ${Math.ceil(wait / 1000)}s for Reddit's rate limit…`);
+    await pause(job, wait);
+    note(job, '');
+  }
+  rate.lastAt = Date.now();
+  rate.nextAt = rate.lastAt + MIN_GAP;
+}
+
+// The pause after each edit/delete: at least half a second, with a little randomness so the
+// rhythm doesn't look automated, and longer while Reddit is asking us to slow down.
+const writeGap = (delayMs) => (Math.max(delayMs, MIN_WRITE_GAP) + Math.random() * 400) * rate.slow;
+
+// One Reddit API call with retries for network problems, "slow down" answers and server errors.
+// Paths may end in .json (as the shared backup code writes them); the OAuth API doesn't need it.
+async function reddit(s, method, pathname, params = {}, job = null) {
+  pathname = pathname.replace(/\.json$/, '');
+  for (let attempt = 0; ; attempt++) {
+    if (job && job.cancel) throw cancelError();
+    await ensureToken(s);
+    await waitForTurn(job);
+    if (job && job.cancel) throw cancelError();
+
+    const url = new URL(OAUTH + pathname);
+    let body;
+    if (method === 'GET') {
+      for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) url.searchParams.set(k, v);
+    } else {
+      body = new URLSearchParams(params);
+    }
+    let res;
+    let text;
+    try {
+      res = await fetch(url, {
+        method,
+        headers: {
+          Authorization: `bearer ${s.auth.access}`,
+          'User-Agent': USER_AGENT,
+          ...(body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+        },
+        body,
+        signal: AbortSignal.timeout(60000),
+      });
+      text = await res.text();
+    } catch (e) {
+      if (job && job.cancel) throw cancelError();
+      const msg = e.name === 'TimeoutError' ? 'the request timed out' : (e.cause && e.cause.code) || e.message;
+      if (attempt < (job ? 6 : 1)) {
+        const secs = Math.min(2 ** (attempt + 1), 60);
+        note(job, `Connection problem (${msg}) — trying again in ${secs}s…`);
+        await pause(job, secs * 1000);
+        note(job, '');
+        continue;
+      }
+      throw new Error(`Could not reach Reddit (${msg}). Check your internet connection, then try again.`);
+    }
+
+    readRate(res.headers);
+    if (res.status === 401 && attempt < 1) { s.auth.expiresAt = 0; continue; } // token expired: refresh it
+    if (res.status === 429) {
+      if (attempt >= 8) throw new Error('Reddit keeps asking us to slow down. Wait a few minutes, then try again with a longer pause between requests.');
+      const ra = parseFloat(res.headers.get('retry-after'));
+      const reset = parseFloat(res.headers.get('x-ratelimit-reset'));
+      const wait = !Number.isNaN(ra) ? Math.max(ra * 1000, 2000) : !Number.isNaN(reset) && reset > 0 ? Math.max(reset * 1000 + 500, 2000) : Math.min(5000 * 2 ** attempt, 120000);
+      rate.slow = Math.min(rate.slow * 2, 8);
+      rate.nextAt = Date.now() + wait;
+      note(job, `Reddit asked us to slow down — waiting ${Math.ceil(wait / 1000)}s…`);
+      continue;
+    }
+    if (res.status >= 500 && attempt < 5) {
+      const secs = 2 ** (attempt + 1);
+      note(job, `Reddit had a hiccup (HTTP ${res.status}) — trying again in ${secs}s…`);
+      await pause(job, secs * 1000);
+      note(job, '');
+      continue;
+    }
+    if ((!res.ok || /^\s*</.test(text || '')) && BLOCK_PAGE.test(text || '')) throw blockedError();
+    if (res.status === 401) throw Object.assign(new Error('Reddit no longer accepts this login. Log out, then log in again.'), { auth: true });
+    if (res.status === 403) {
+      throw Object.assign(new Error(method === 'POST'
+        ? 'Reddit refused this change (HTTP 403).'
+        : 'Reddit refused access (HTTP 403). It may be private, quarantined or removed.'), { refused: true });
+    }
+    if (!res.ok) throw new Error(`Reddit answered HTTP ${res.status}${text ? ': ' + text.replace(/\s+/g, ' ').slice(0, 120) : ''}`);
+    if (rate.slow > 1) rate.slow = Math.max(1, rate.slow * 0.9);
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(/<html|<!doctype/i.test(text)
+        ? `Reddit sent a web page instead of data for ${pathname}. Try again in a few minutes.`
+        : `Reddit sent an unexpected answer for ${pathname}`);
+    }
+  }
+}
+
+// Downloads one image/video for a backup: gives up on files over 200 MB and on links that lead
+// to web pages, retries once after a network or server error, times out only if it stalls.
+async function fetchMedia(url, job) {
+  const giveUp = (msg) => Object.assign(new Error(msg), { keep: true });
+  for (let attempt = 0; ; attempt++) {
+    const ctrl = new AbortController();
+    let timer = null;
+    const stillAlive = () => { clearTimeout(timer); timer = setTimeout(() => ctrl.abort(), 60000); };
+    stillAlive();
+    try {
+      const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, redirect: 'follow', signal: ctrl.signal });
+      if (!res.ok) throw (res.status >= 500 ? new Error(`HTTP ${res.status}`) : giveUp(`HTTP ${res.status}`));
+      const len = Number(res.headers.get('content-length'));
+      if (len > MAX_MEDIA_FILE) throw giveUp(`too large (${BackupKit.fmtBytes(len)})`);
+      const type = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (/^text\/html/.test(type)) throw giveUp('the link points to a web page, not a file');
+      if (/^https:\/\/i\.imgur\.com\/removed\.png/.test(res.url)) throw giveUp('it was removed from Imgur');
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of res.body) {
+        size += chunk.length;
+        if (size > MAX_MEDIA_FILE) { ctrl.abort(); throw giveUp(`too large (over ${BackupKit.fmtBytes(MAX_MEDIA_FILE)})`); }
+        chunks.push(chunk);
+        stillAlive();
+      }
+      const all = Buffer.concat(chunks, size);
+      return { buf: new Uint8Array(all.buffer, all.byteOffset, all.byteLength), type };
+    } catch (e) {
+      const err = e.name === 'AbortError' ? new Error('the download stalled') : e;
+      if (err.keep || attempt >= 1 || (job && job.cancel)) throw err;
+      await sleep(1500);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function normalize(child) {
-  const d = child.data;
+  const d = child && child.data;
+  if (!d || !d.name) return null;
   const isComment = child.kind === 't1';
   return {
     id: d.name,
     kind: isComment ? 'comment' : 'post',
-    subreddit: d.subreddit,
+    subreddit: d.subreddit || '',
     title: isComment ? d.link_title || '' : d.title || '',
     body: isComment ? d.body || '' : d.selftext || '',
-    url: isComment ? '' : d.url || '',
+    url: isComment ? '' : d.url_overridden_by_dest || d.url || '',
     permalink: d.permalink ? 'https://www.reddit.com' + d.permalink : '',
-    score: d.score,
-    created: d.created_utc,
+    score: Number(d.score) || 0,
+    created: Number(d.created_utc) || 0,
     edited: d.edited || false,
     isSelf: isComment ? true : !!d.is_self,
     archived: !!d.archived,
-    nsfw: !!d.over_18,
-    numComments: d.num_comments,
     raw: d,
   };
 }
@@ -198,100 +400,179 @@ const publicItem = ({ raw, ...rest }) => rest;
 
 // ---------------------------------------------------------------- backups
 
-function csvEscape(v) {
-  const s = v === undefined || v === null ? '' : String(v);
-  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
-
-function toCSV(items) {
-  const cols = ['id', 'kind', 'subreddit', 'created_iso', 'score', 'title', 'body', 'url', 'permalink', 'edited', 'archived'];
-  const lines = [cols.join(',')];
-  for (const it of items) {
-    lines.push([
-      it.id, it.kind, it.subreddit, new Date(it.created * 1000).toISOString(), it.score,
-      it.title, it.body, it.url, it.permalink, it.edited ? 'yes' : '', it.archived ? 'yes' : '',
-    ].map(csvEscape).join(','));
+// Saves a backup next to the others without overwriting any, and returns its file name.
+// It's written to a .part file first, so a half-written backup never looks finished.
+async function saveBlob(filename, blob) {
+  let tmp = null;
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const ext = path.extname(filename);
+    const stem = filename.slice(0, filename.length - ext.length);
+    let name = filename;
+    for (let i = 2; fs.existsSync(path.join(BACKUP_DIR, name)); i++) name = `${stem}-${i}${ext}`;
+    tmp = path.join(BACKUP_DIR, name + '.part');
+    await pipeline(Readable.fromWeb(blob.stream()), fs.createWriteStream(tmp));
+    fs.renameSync(tmp, path.join(BACKUP_DIR, name));
+    return name;
+  } catch (e) {
+    if (tmp) try { fs.unlinkSync(tmp); } catch {}
+    const why = { ENOSPC: 'the disk is full', EACCES: 'no permission', EPERM: 'no permission', EROFS: 'the disk is read-only' }[e.code] || e.code || e.message;
+    throw new Error(`Could not save the backup file in ${BACKUP_DIR} (${why})`);
   }
-  return '﻿' + lines.join('\r\n');
 }
 
-function toJSON(s, items) {
-  return JSON.stringify({
-    exportedAt: new Date().toISOString(),
-    user: s.user && s.user.name,
-    count: items.length,
-    items: items.map((it) => ({ ...publicItem(it), raw: it.raw })),
-  }, null, 2);
+function cleanOpts(o = {}) {
+  return {
+    format: BackupKit.FORMATS.includes(o.format) ? o.format : 'html',
+    media: o.media !== false,
+    contextMedia: !!o.contextMedia,
+    context: o.context !== false,
+    threads: !!o.threads,
+  };
 }
 
-function saveBackupToDisk(s, items, label) {
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const base = `${(s.user && s.user.name) || 'user'}-${label}-${stamp}`.replace(/[^\w.-]/g, '_');
-  fs.writeFileSync(path.join(BACKUP_DIR, base + '.json'), toJSON(s, items));
-  fs.writeFileSync(path.join(BACKUP_DIR, base + '.csv'), toCSV(items));
-  return base;
+async function backupInJob(s, job, arr, label, opts, extraThreads = []) {
+  const res = await BackupKit.buildBackup({
+    items: arr, label, opts, extraThreads,
+    deps: {
+      reddit: (method, p, params) => reddit(s, method, p, params, job),
+      fetchMedia: (url) => fetchMedia(url, job),
+      user: s.user.name,
+      isCancelled: () => !!job.cancel,
+    },
+    progress: (text, done, total) => { job.phase = { text, done, total }; },
+  });
+  job.phase = { text: 'Saving the file', done: 0, total: 1 };
+  const name = await saveBlob(res.filename, res.blob);
+  job.phase = null;
+  job.files.push(name);
+  const extras = [
+    res.mediaCount ? `${res.mediaCount} images/videos (${BackupKit.fmtBytes(res.mediaBytes)})` : '',
+    res.threadCount ? `${res.threadCount} threads` : '',
+  ].filter(Boolean).join(', ');
+  logJob(job, `Saved ${FORMAT_NAMES[res.format]} backup: backups/${name} — ${res.itemCount} items${extras ? ', ' + extras : ''}.`);
+  for (const w of res.warnings) logJob(job, 'Note: ' + w);
+  return name;
 }
 
-// ---------------------------------------------------------------- jobs
-
-function newJob(s, type, total) {
-  s.job = { id: randomId(6), type, status: 'running', total, done: 0, ok: 0, failed: 0, skipped: 0, log: [], cancel: false, startedAt: Date.now() };
-  return s.job;
+// The automatic backup before edits/deletes. If the full backup can't be made, a basic one
+// (from the scanned data, no network needed) is saved instead. If even that fails, nothing is changed.
+async function safetyBackup(s, job, arr, action, opts) {
+  try {
+    return await backupInJob(s, job, arr, action, opts);
+  } catch (e) {
+    if (e.cancelled || job.cancel) throw cancelError();
+    if (e.auth || (!opts.media && !opts.context && !opts.threads)) throw e;
+    logJob(job, `The full backup didn't work (${e.message}). Saving a basic backup from the scanned data instead…`);
+    return backupInJob(s, job, arr, action, { format: opts.format, media: false, contextMedia: false, context: false, threads: false });
+  }
 }
 
-function logJob(job, msg) {
-  job.log.push(`[${new Date().toLocaleTimeString()}] ${msg}`);
-  if (job.log.length > 500) job.log.splice(0, job.log.length - 500);
+// Backups are named <user>-<what>-<date>_<time>[-n].<ext>; each account only sees its own.
+function listBackups(user) {
+  let names = [];
+  try { names = fs.readdirSync(BACKUP_DIR); } catch { return []; }
+  const escaped = user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const mine = new RegExp(`^${escaped}-(all|selected|edit|delete|edit_delete|thread-[a-z0-9]+)-\\d{4}-\\d\\d-\\d\\d_\\d\\d-\\d\\d-\\d\\d(-\\d+)?\\.(html|zip|csv|json)$`, 'i');
+  return names
+    .filter((n) => mine.test(n))
+    .map((n) => { const st = fs.statSync(path.join(BACKUP_DIR, n)); return { name: n, size: st.size, time: st.mtimeMs }; })
+    .sort((a, b) => b.time - a.time);
 }
 
-function finishJob(job, err) {
-  job.status = err ? 'error' : job.cancel ? 'cancelled' : 'done';
-  if (err) logJob(job, 'ERROR: ' + err.message);
-  logJob(job, `Finished: ${job.ok} ok, ${job.failed} failed, ${job.skipped} skipped.`);
-  job.finishedAt = Date.now();
+async function threadIdFrom(input, job) {
+  const str = String(input || '').trim();
+  let m = str.match(/\/comments\/([a-z0-9]{2,12})/i) || str.match(/redd\.it\/([a-z0-9]{2,12})/i) || str.match(/^t3_([a-z0-9]{2,12})$/i);
+  if (m) return m[1].toLowerCase();
+  // Share links (reddit.com/r/<sub>/s/<code>) redirect to the real post. If they don't, the
+  // page they lead to names the post in its canonical address.
+  m = str.match(/reddit\.com(\/r\/[A-Za-z0-9_]+\/s\/[A-Za-z0-9]+)/i);
+  if (!m) return null;
+  await waitForTurn(job);
+  let res;
+  let body = '';
+  try {
+    res = await fetch(WWW + m[1], { redirect: 'follow', headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(30000) });
+    if (/\/comments\/[a-z0-9]{2,12}/i.test(res.url)) { if (res.body) res.body.cancel().catch(() => {}); }
+    else body = (await res.text()).slice(0, 2000000);
+  } catch (e) {
+    if (job && job.cancel) throw cancelError();
+    const why = e.name === 'TimeoutError' ? 'it took too long' : (e.cause && e.cause.code) || e.message;
+    throw new Error(`Could not open the share link (${why}). Open it in your browser, then paste the address it leads to instead.`);
+  }
+  const real = res.url.match(/\/comments\/([a-z0-9]{2,12})/i)
+    || body.match(/<link[^>]+rel="canonical"[^>]+href="[^"]*\/comments\/([a-z0-9]{2,12})/i)
+    || body.match(/<meta[^>]+property="og:url"[^>]+content="[^"]*\/comments\/([a-z0-9]{2,12})/i);
+  if (real) return real[1].toLowerCase();
+  if (BLOCK_PAGE.test(body)) throw blockedError();
+  throw new Error('That share link didn\'t lead to a Reddit post. Open it in your browser, then paste the address it leads to instead.');
 }
+
+// ---------------------------------------------------------------- scan / edit / delete
 
 async function runScan(s, job, { posts, comments, deep }) {
   const sources = [];
-  if (posts) sources.push('submitted');
-  if (comments) sources.push('comments');
-  // Each Reddit listing stops at ~1000 items. Deep scan walks several sort orders
-  // and merges them, which usually finds many more of your old items.
-  const sorts = deep
-    ? [['new'], ['top', 'all'], ['controversial', 'all'], ['hot'],
-       ...['year', 'month', 'week'].flatMap((t) => [['top', t], ['controversial', t]])]
-    : [['new']];
-  job.total = sources.length * sorts.length;
+  if (posts) sources.push(['submitted', 'posts']);
+  if (comments) sources.push(['comments', 'comments']);
+  // Every Reddit listing stops at about 1000 items, and items you delete leave gaps that are
+  // not filled with older ones. So when the newest-first listing is long, deep scan also walks
+  // other sort orders, which usually surfaces many older items.
+  const extraSorts = [['top', 'all'], ['controversial', 'all'], ['hot'],
+    ...['year', 'month', 'week', 'day'].flatMap((t) => [['top', t], ['controversial', t]])];
+  const WINDOW_DAYS = { day: 1, week: 7, month: 31, year: 366 };
+  job.total = sources.length;
   const found = new Map();
   const capped = new Set();
+  s.items = found; // the list fills in while scanning, and keeps what was found if the scan stops
+  s.scanInfo = { capped: [], deep, partial: true };
 
-  for (const src of sources) {
-    for (const [sort, t] of sorts) {
-      if (job.cancel) return;
-      let after = null, pages = 0, before = found.size, listed = 0;
-      do {
-        const data = await reddit(s, 'GET', `/user/${encodeURIComponent(s.user.name)}/${src}`, {
-          limit: 100, sort, t, after, raw_json: 1,
-        });
-        const children = (data.data && data.data.children) || [];
-        for (const c of children) if (!found.has(c.data.name)) found.set(c.data.name, normalize(c));
-        listed += children.length;
-        after = data.data && data.data.after;
-        pages++;
-        job.found = found.size;
-      } while (after && pages < 12 && !job.cancel);
-      // Reddit stops every listing at ~1000 items; hitting that means older items may be hidden.
-      if (listed >= 990) capped.add(src === 'submitted' ? 'posts' : 'comments');
-      job.done++;
-      job.ok++;
-      logJob(job, `${src} sorted by ${sort}${t ? '/' + t : ''}: ${listed} listed, +${found.size - before} new (total ${found.size})`);
+  const listing = async (src, sort, t) => {
+    let after = null;
+    let pages = 0;
+    let listed = 0;
+    let oldest = Infinity;
+    const before = found.size;
+    do {
+      if (job.cancel) break;
+      const data = await reddit(s, 'GET', `/user/${encodeURIComponent(s.user.name)}/${src}`, { limit: 100, sort, t, after, raw_json: 1 }, job);
+      const children = (data && data.data && data.data.children) || [];
+      for (const c of children) {
+        const it = normalize(c);
+        if (!it) continue;
+        if (!found.has(it.id)) found.set(it.id, it);
+        if (it.created) oldest = Math.min(oldest, it.created);
+      }
+      listed += children.length;
+      after = data && data.data && data.data.after;
+      pages++;
+      job.found = found.size;
+    } while (after && pages < 12);
+    job.done++;
+    job.ok++;
+    logJob(job, `${src === 'submitted' ? 'Posts' : 'Comments'}, ${sort}${t ? ' (' + t + ')' : ''}: ${listed} listed, ${found.size - before} new — ${found.size} total`);
+    return { listed, oldest };
+  };
+
+  try {
+    for (const [src, label] of sources) {
+      if (job.cancel) break;
+      const { listed, oldest } = await listing(src, 'new');
+      if (listed >= 900) capped.add(label);
+      if (!deep || listed < 500) continue; // a short list: the newest-first listing already had everything
+      // "Top of the past week" etc. can only add something if that period reaches further back
+      // than the newest-first listing did.
+      const reachedDays = oldest === Infinity ? 0 : (Date.now() / 1000 - oldest) / 86400;
+      const sorts = extraSorts.filter(([, t]) => !WINDOW_DAYS[t] || WINDOW_DAYS[t] > reachedDays);
+      job.total += sorts.length;
+      for (const [sort, t] of sorts) {
+        if (job.cancel) break;
+        await listing(src, sort, t);
+      }
     }
+  } finally {
+    s.scanInfo = { capped: [...capped], deep, partial: !!job.cancel || job.status === 'error' };
   }
-  if (job.cancel) return;
-  s.items = found;
-  s.scanInfo = { at: Date.now(), capped: [...capped], deep: !!deep };
-  if (capped.size) logJob(job, `Reddit's 1000-item listing limit was reached for ${[...capped].join(' and ')} — some older items may not be listed.`);
+  if (capped.size) logJob(job, `Reddit's 1000-item listing limit was reached for your ${[...capped].join(' and ')} — some older items may not be listed yet.`);
 }
 
 function randomText(len = 24) {
@@ -299,67 +580,228 @@ function randomText(len = 24) {
   return Array.from(crypto.randomBytes(len), (b) => chars[b % chars.length]).join('');
 }
 
-async function editItem(s, it, text) {
-  const out = await reddit(s, 'POST', '/api/editusertext', { api_type: 'json', thing_id: it.id, text: text.replace(/\{random\}/g, () => randomText()) });
+const apiErrors = (out) => {
   const errs = out && out.json && out.json.errors;
-  if (errs && errs.length) throw new Error(errs.map((e) => e.join(' ')).join('; '));
-  const thing = out && out.json && out.json.data && out.json.data.things && out.json.data.things[0];
-  if (thing) {
-    const fresh = normalize(thing);
-    it.body = fresh.body;
-    it.edited = fresh.edited || true;
+  return errs && errs.length ? errs.map((e) => (Array.isArray(e) ? e.filter(Boolean).join(' ') : String(e))).join('; ') : '';
+};
+
+// Reddit's own per-user limit on edits ("you are doing that too much. try again in 5 minutes").
+function rateLimitWait(out) {
+  const errs = (out && out.json && out.json.errors) || [];
+  const rl = errs.find((e) => Array.isArray(e) && e[0] === 'RATELIMIT');
+  if (!rl) return 0;
+  let secs = Number(out.json.ratelimit);
+  if (!(secs > 0)) {
+    const m = String(rl[1] || '').match(/(\d+)\s*(second|minute|hour)/i);
+    secs = m ? Number(m[1]) * ({ second: 1, minute: 60, hour: 3600 }[m[2].toLowerCase()]) : 60;
   }
+  return Math.min(secs, 3600) * 1000 + 1000;
 }
 
-async function deleteItem(s, it) {
-  await reddit(s, 'POST', '/api/del', { id: it.id });
+// Edit refusals that won't change if we try again later (as opposed to "too fast" or a network
+// problem). Only after one of these does "Edit, then delete" delete without the overwrite.
+const PERMANENT_EDIT_ERRORS = new Set(['TOO_OLD', 'NOT_AUTHOR', 'DELETED_COMMENT', 'DELETED_LINK', 'NO_THING_ID', 'THREAD_LOCKED', 'COMMENT_LOCKED']);
+const permanentEditError = (out, msg) => {
+  const codes = ((out && out.json && out.json.errors) || []).map((e) => (Array.isArray(e) ? String(e[0]) : ''));
+  return codes.some((c) => PERMANENT_EDIT_ERRORS.has(c)) || /\b(locked|archived|too old|piece of history)\b/i.test(msg);
+};
+
+async function editItem(s, job, it, text) {
+  const sent = text.replace(/\{random\}/g, () => randomText());
+  let out;
+  for (let tries = 0; ; tries++) {
+    out = await reddit(s, 'POST', '/api/editusertext', { api_type: 'json', thing_id: it.id, text: sent, raw_json: 1 }, job);
+    const wait = rateLimitWait(out);
+    if (!wait || tries >= 5) break;
+    rate.slow = Math.min(rate.slow * 2, 8);
+    note(job, `Reddit says we're editing too fast — waiting ${Math.ceil(wait / 1000)}s before trying again…`);
+    await pause(job, wait);
+    note(job, '');
+    if (job.cancel) throw cancelError();
+  }
+  const err = apiErrors(out);
+  if (err) throw Object.assign(new Error(err), { permanent: permanentEditError(out, err) });
+  const thing = out && out.json && out.json.data && out.json.data.things && out.json.data.things[0];
+  const fresh = thing && normalize(thing);
+  it.body = fresh ? fresh.body : sent;
+  if (fresh) it.raw = { ...it.raw, ...thing.data };
+  it.edited = true;
+  return sent;
+}
+
+async function deleteItem(s, job, it) {
+  const out = await reddit(s, 'POST', '/api/del', { id: it.id }, job);
+  const err = apiErrors(out);
+  if (err) throw new Error(err);
   s.items.delete(it.id);
+  job.removed.push(it.id);
 }
 
-async function runAction(s, job, { action, ids, text, delayMs }) {
-  for (const id of ids) {
-    if (job.cancel) break;
-    const it = s.items.get(id);
-    const label = it ? `${it.kind} ${id} in r/${it.subreddit}` : id;
-    try {
-      if (!it) { job.skipped++; logJob(job, `Skipped ${id}: not in scanned list`); continue; }
-      if (action === 'edit' || action === 'edit_delete') {
-        if (!it.isSelf) {
-          if (action === 'edit') { job.skipped++; logJob(job, `Skipped ${label}: link posts can't be edited`); continue; }
-        } else {
-          try {
-            await editItem(s, it, text);
-            if (action === 'edit') logJob(job, `Edited ${label}`);
-          } catch (e) {
-            if (action === 'edit') throw e;
-            logJob(job, `Edit failed for ${label} (${e.message}) — deleting anyway`);
+const labelOf = (it) => `${it.kind} in r/${it.subreddit} (${it.id})`;
+
+async function runAction(s, job, { action, ids, text, delayMs, keep = [] }) {
+  const processed = [];
+  const keepSet = new Set(keep.map((k) => String(k).toLowerCase()));
+  let sameFailures = 0;
+  let lastFailure = '';
+  let failure = null;
+  job.actionStartedAt = Date.now();
+  try {
+    for (const id of ids) {
+      if (job.cancel) break;
+      const it = s.items.get(id);
+      let worked = false;
+      try {
+        if (!it) { job.skipped++; logJob(job, `Skipped ${id}: it's no longer in the scanned list.`); continue; }
+        if (keepSet.has(it.subreddit.toLowerCase())) { job.skipped++; logJob(job, `Skipped ${labelOf(it)}: r/${it.subreddit} is in your "Keep subreddits" list.`); continue; }
+        const wantsEdit = action === 'edit' || action === 'edit_delete';
+        const wantsDelete = action === 'delete' || action === 'edit_delete';
+        let sent = null;
+        if (wantsEdit) {
+          if (!it.isSelf || it.archived) {
+            const why = !it.isSelf ? 'only text posts and comments can be edited' : 'Reddit doesn\'t allow editing archived items';
+            if (!wantsDelete) { job.skipped++; logJob(job, `Skipped ${labelOf(it)}: ${why}.`); continue; }
+          } else {
+            try {
+              sent = await editItem(s, job, it, text);
+              if (!wantsDelete) logJob(job, `Edited ${labelOf(it)}`);
+            } catch (e) {
+              if (e.cancelled || e.auth || !wantsDelete) throw e;
+              // Deleted items can never be edited again, so only delete without the overwrite
+              // when Reddit will never allow the edit. Otherwise leave it for another try.
+              if (!e.permanent && !e.refused) throw new Error(`not deleted, because overwriting it first didn't work (${e.message}). Run "Edit, then delete" again for it later`);
+              logJob(job, `Reddit won't let ${labelOf(it)} be edited (${e.message}) — deleting it without the overwrite.`);
+            }
+            if (wantsDelete && sent !== null) await pause(job, writeGap(delayMs));
+            if (job.cancel) break;
           }
-          if (action === 'edit_delete') await sleep(delayMs);
         }
+        if (wantsDelete) {
+          await deleteItem(s, job, it);
+          logJob(job, `Deleted ${labelOf(it)}`);
+        }
+        processed.push({ id, it, sent, deleted: wantsDelete });
+        job.ok++;
+        worked = true;
+        sameFailures = 0;
+      } catch (e) {
+        if (e.cancelled) break;
+        job.failed++;
+        if (e.auth) throw e; // the login stopped working: stop instead of failing every remaining item
+        logJob(job, `FAILED ${it ? labelOf(it) : id}: ${e.message}`);
+        sameFailures = e.message === lastFailure ? sameFailures + 1 : 1;
+        lastFailure = e.message;
+        if (sameFailures >= 5) throw new Error(`The last 5 items all failed the same way, so the rest were left alone: ${e.message}`);
+      } finally {
+        job.done++;
       }
-      if (action === 'delete' || action === 'edit_delete') {
-        await deleteItem(s, it);
-        logJob(job, `Deleted ${label}`);
-      }
-      job.ok++;
-    } catch (e) {
-      job.failed++;
-      logJob(job, `FAILED ${label}: ${e.message}`);
-    } finally {
-      job.done++;
+      if (worked) await pause(job, writeGap(delayMs));
     }
-    if (delayMs) await sleep(delayMs);
+  } catch (e) {
+    failure = e;
+  }
+  // Also after an error: whatever was changed so far gets double-checked.
+  if (processed.length) await verifyChanges(s, job, processed);
+  if (failure) throw failure;
+}
+
+// Ask Reddit whether the edits/deletes really went through, and put back anything that didn't.
+async function verifyChanges(s, job, processed) {
+  const norm = (x) => String(x || '').replace(/\s+/g, ' ').trim();
+  const lookup = async (list, info) => {
+    for (let i = 0; i < list.length; i += 100) {
+      const batch = list.slice(i, i + 100);
+      const data = await reddit(s, 'GET', '/api/info', { id: batch.map((p) => p.id).join(','), raw_json: 1 }, job);
+      for (const c of (data && data.data && data.data.children) || []) if (c && c.data) info.set(c.data.name, c);
+      job.phase.done = Math.min(i + 100, list.length);
+    }
+  };
+  // Did this change not go through? (Something Reddit no longer returns at all is gone.)
+  const notDone = (p, c) => {
+    const d = c && c.data;
+    if (!d) return false;
+    if (p.deleted) return !!(d.author && d.author !== '[deleted]');
+    return p.sent !== null && norm(p.it.kind === 'comment' ? d.body : d.selftext) !== norm(p.sent);
+  };
+  try {
+    job.phase = { text: 'Checking with Reddit that the changes went through', done: 0, total: processed.length };
+    await sleep(1500);
+    const info = new Map();
+    await lookup(processed, info);
+    let bad = processed.filter((p) => notDone(p, info.get(p.id)));
+    if (bad.length && !job.cancel) {
+      // Reddit sometimes takes a few seconds to show a change everywhere: look once more.
+      job.phase = { text: 'Checking a few changes again', done: 0, total: bad.length };
+      await pause(job, 5000);
+      await lookup(bad, info);
+      bad = bad.filter((p) => notDone(p, info.get(p.id)));
+    }
+    for (const p of bad) {
+      const fresh = normalize(info.get(p.id));
+      if (fresh) s.items.set(fresh.id, fresh);
+      logJob(job, p.deleted
+        ? `Still on Reddit after deleting: ${labelOf(p.it)} — it's back in the list so you can try again.`
+        : `The edit didn't stick for ${labelOf(p.it)}.`);
+    }
+    job.ok -= bad.length;
+    job.failed += bad.length;
+    logJob(job, bad.length
+      ? `Checked with Reddit: ${bad.length} of ${processed.length} changes did not go through.`
+      : `Checked with Reddit: all ${processed.length} changes went through.`);
+  } catch (e) {
+    if (e.cancelled || e.auth) return;
+    logJob(job, `Couldn't double-check the results with Reddit (${e.message}). You can scan again to see what's left.`);
+  } finally {
+    job.phase = null;
   }
 }
 
 function startJob(s, type, total, fn) {
-  if (s.job && s.job.status === 'running') throw Object.assign(new Error('A job is already running'), { status: 409 });
+  if (s.job && s.job.status === 'running') throw Object.assign(new Error('Please wait — something is already running.'), { status: 409 });
   const job = newJob(s, type, total);
-  fn(job).then(() => finishJob(job), (e) => finishJob(job, e));
+  (async () => {
+    try {
+      await fn(job);
+      job.status = job.cancel ? 'stopped' : 'done';
+    } catch (e) {
+      if (e.cancelled || job.cancel) {
+        job.status = 'stopped';
+      } else {
+        job.status = 'error';
+        job.error = e.message;
+        logJob(job, 'ERROR: ' + e.message);
+      }
+    }
+    job.phase = null;
+    job.note = '';
+    if (type === 'scan') logJob(job, `${job.status === 'done' ? 'Finished' : 'Stopped'}: ${s.items.size} items found.`);
+    else if (type !== 'backup') logJob(job, `Finished: ${job.ok} ok, ${job.failed} failed, ${job.skipped} skipped.`);
+    job.finishedAt = Date.now();
+  })();
   return job;
 }
 
-const jobView = (j) => j && (({ cancel, ...rest }) => rest)(j);
+// What the page sees of a job. While polling, the page says what it already has
+// (?job=<id>&seq=<log lines seen>&removed=<deleted ids seen>) and only gets what's new,
+// so checking on a long job stays cheap.
+function jobView(j, q = null) {
+  if (!j) return null;
+  const { cancel, log, removed, ...rest } = j;
+  const same = !!q && q.get('job') === j.id;
+  const missing = same ? j.logSeq - Number(q.get('seq')) : NaN;
+  const lines = Number.isInteger(missing) && missing >= 0 && missing <= log.length ? log.slice(log.length - missing) : log;
+  const seen = same ? Number(q.get('removed')) : NaN;
+  const from = Number.isInteger(seen) && seen >= 0 && seen <= removed.length ? seen : 0;
+  return {
+    ...rest,
+    cancelling: !!cancel,
+    now: Date.now(),
+    logFrom: j.logSeq - lines.length,
+    log: lines,
+    removedFrom: from,
+    removed: removed.slice(from),
+  };
+}
 
 // ---------------------------------------------------------------- routes
 
@@ -367,12 +809,29 @@ async function handleApi(req, res, s, url) {
   const route = `${req.method} ${url.pathname}`;
   const needUser = () => { if (!s.user) throw Object.assign(new Error('Not logged in'), { status: 401 }); };
 
+  if (req.method === 'GET' && url.pathname.startsWith('/api/backups/')) {
+    needUser();
+    const name = decodeURIComponent(url.pathname.slice('/api/backups/'.length));
+    if (!listBackups(s.user.name).some((b) => b.name === name)) return send(res, 404, { error: 'No such backup' });
+    const file = path.join(BACKUP_DIR, name);
+    const st = fs.statSync(file);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': st.size,
+      'Content-Disposition': `attachment; filename="${name}"`,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': 'sandbox',
+      'Cache-Control': 'no-store',
+    });
+    return fs.createReadStream(file).pipe(res);
+  }
+
   switch (route) {
     case 'GET /api/status':
       return send(res, 200, {
         configured: !!(CLIENT_ID && CLIENT_SECRET),
         redirectUri: REDIRECT_URI,
-        user: s.user ? { name: s.user.name, karma: (s.user.link_karma || 0) + (s.user.comment_karma || 0), created: s.user.created_utc } : null,
+        user: s.user ? { name: s.user.name } : null,
         authMode: s.auth && s.auth.mode,
         itemCount: s.items.size,
         job: jobView(s.job),
@@ -409,41 +868,57 @@ async function handleApi(req, res, s, url) {
       return send(res, 200, { job: jobView(job) });
     }
 
+    case 'GET /api/backups':
+      needUser();
+      return send(res, 200, { backups: listBackups(s.user.name) });
+
     case 'POST /api/backup': {
       needUser();
-      const { ids, format } = await readBody(req);
-      const list = (Array.isArray(ids) ? ids.map((id) => s.items.get(id)).filter(Boolean) : [...s.items.values()]);
-      const stamp = new Date().toISOString().slice(0, 10);
-      const name = `reddit-${s.user.name}-backup-${stamp}`;
-      if (format === 'csv') {
-        return send(res, 200, toCSV(list), { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${name}.csv"` });
+      const body = await readBody(req);
+      const opts = cleanOpts(body.opts);
+      if (body.threadUrl !== undefined) {
+        const job = startJob(s, 'backup', 0, async (j) => {
+          const id = await threadIdFrom(body.threadUrl, j);
+          if (!id) throw new Error('That doesn\'t look like a link to a Reddit post. It should look like https://www.reddit.com/r/sub/comments/abc123/title/');
+          if (opts.format === 'csv') opts.format = 'html'; // a thread can't be shown in a spreadsheet
+          await backupInJob(s, j, [], 'thread-' + id, { ...opts, threads: true }, ['t3_' + id]);
+        });
+        return send(res, 200, { job: jobView(job) });
       }
-      return send(res, 200, toJSON(s, list), { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': `attachment; filename="${name}.json"` });
+      const ids = Array.isArray(body.ids) ? body.ids : null;
+      const arr = (ids ? ids.map((id) => s.items.get(id)).filter(Boolean) : [...s.items.values()]).sort((a, b) => b.created - a.created);
+      if (!arr.length) throw new Error(ids ? 'Select some items first.' : 'Scan your account first.');
+      const job = startJob(s, 'backup', 0, (j) => backupInJob(s, j, arr, ids ? 'selected' : 'all', opts));
+      return send(res, 200, { job: jobView(job) });
     }
 
     case 'POST /api/action': {
       needUser();
-      const { action, ids, text, delayMs } = await readBody(req);
+      const { action, ids, text, delayMs, keep, opts } = await readBody(req);
       if (!['edit', 'delete', 'edit_delete'].includes(action)) throw new Error('Unknown action');
-      if (!Array.isArray(ids) || !ids.length) throw new Error('No items selected');
-      if (action !== 'delete' && !text) throw new Error('Replacement text is required for editing');
-      const delay = Math.min(Math.max(Number(delayMs) || 0, 0), 60_000);
+      if (!Array.isArray(ids) || !ids.length) throw new Error('Select some items first.');
+      if (action !== 'delete' && !String(text || '').trim()) throw new Error('Enter replacement text first.');
+      if (action !== 'delete' && String(text).replace(/\{random\}/g, 'x'.repeat(24)).length > MAX_TEXT) {
+        throw new Error(`The replacement text is too long: Reddit allows at most ${MAX_TEXT.toLocaleString('en-US')} characters in a comment.`);
+      }
+      const delay = Math.min(Math.max(Number(delayMs) || 0, MIN_WRITE_GAP), 60_000);
       const targets = ids.map((id) => s.items.get(id)).filter(Boolean);
-      // Safety net: always write a backup of everything about to be changed.
-      const backupName = saveBackupToDisk(s, targets, action);
+      if (!targets.length) throw new Error('Those items aren\'t in the scanned list any more. Scan again, then pick them.');
       const job = startJob(s, action, ids.length, async (j) => {
-        logJob(j, `Saved safety backup to backups/${backupName}.json and .csv`);
-        await runAction(s, j, { action, ids, text, delayMs: delay });
+        // Safety net: a backup of everything about to be changed is written first.
+        await safetyBackup(s, j, targets, action, cleanOpts(opts));
+        if (j.cancel) return;
+        await runAction(s, j, { action, ids, text: String(text || ''), delayMs: delay, keep: Array.isArray(keep) ? keep : [] });
       });
-      return send(res, 200, { job: jobView(job), backup: backupName });
+      return send(res, 200, { job: jobView(job) });
     }
 
     case 'GET /api/job':
-      return send(res, 200, { job: jobView(s.job) });
+      return send(res, 200, { job: jobView(s.job, url.searchParams) });
 
     case 'POST /api/job/cancel':
-      if (s.job && s.job.status === 'running') { s.job.cancel = true; logJob(s.job, 'Cancelling…'); }
-      return send(res, 200, { job: jobView(s.job) });
+      if (s.job && s.job.status === 'running' && !s.job.cancel) { s.job.cancel = true; logJob(s.job, 'Stopping after the current step…'); }
+      return send(res, 200, { ok: true });
 
     default:
       return send(res, 404, { error: 'Not found' });
@@ -464,7 +939,7 @@ async function handleAuth(req, res, s, url) {
   if (url.pathname === '/auth/callback') {
     const err = url.searchParams.get('error');
     const back = (msg) => { res.writeHead(302, { Location: '/?error=' + encodeURIComponent(msg) }); res.end(); };
-    if (err) return back(`Reddit returned: ${err}`);
+    if (err) return back(err === 'access_denied' ? 'You chose not to allow access on Reddit.' : `Reddit returned: ${err}`);
     if (!s.oauthState || url.searchParams.get('state') !== s.oauthState) return back('Login state mismatch — please try again');
     s.oauthState = null;
     try {
@@ -481,33 +956,55 @@ async function handleAuth(req, res, s, url) {
   return send(res, 404, 'Not found');
 }
 
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+// The web app uses the same stylesheet as the extension.
+const SHARED = { '/style.css': path.join(__dirname, 'extension', 'app.css') };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
 function serveStatic(req, res, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');
   const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-  const file = path.normalize(path.join(PUBLIC_DIR, rel));
-  if (!file.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) return send(res, 404, 'Not found');
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+  let file = SHARED[url.pathname];
+  if (!file) {
+    try { file = path.normalize(path.join(PUBLIC_DIR, decodeURIComponent(rel))); } catch { return send(res, 400, 'Bad request'); }
+    if (!file.startsWith(PUBLIC_DIR + path.sep)) return send(res, 404, 'Not found');
+  }
+  if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return send(res, 404, 'Not found');
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
   fs.createReadStream(file).pipe(res);
 }
 
+// When the server only listens on this computer, only accept requests addressed to it by that
+// name, which stops other websites from reaching it through DNS tricks.
+const LOOPBACK = /^(127\.\d+\.\d+\.\d+|localhost|::1)$/i.test(HOST);
+function hostAllowed(req) {
+  if (!LOOPBACK) return true;
+  const h = String(req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const s = getSession(req, res);
+  if (!hostAllowed(req)) return send(res, 403, 'Open this app at http://localhost:' + PORT);
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { return send(res, 400, 'Bad request'); }
+  const isApi = url.pathname.startsWith('/api/');
   try {
-    // Basic CSRF guard: state-changing API calls must come from this app's own pages.
-    if (req.method === 'POST' && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) {
-      return send(res, 403, { error: 'Cross-origin request blocked' });
+    if (!isApi && !url.pathname.startsWith('/auth/')) return serveStatic(req, res, url);
+    // State-changing API calls must come from this app's own pages.
+    if (req.method === 'POST') {
+      let from = null;
+      try { from = req.headers.origin ? new URL(req.headers.origin).host : req.headers.host; } catch {}
+      if (from !== req.headers.host) return send(res, 403, { error: 'Cross-origin request blocked' });
+      if (isApi && !/^application\/json\b/i.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected JSON' });
     }
-    if (url.pathname.startsWith('/api/')) return await handleApi(req, res, s, url);
-    if (url.pathname.startsWith('/auth/')) return await handleAuth(req, res, s, url);
-    return serveStatic(req, res, url);
+    const s = getSession(req, res);
+    if (isApi) return await handleApi(req, res, s, url);
+    return await handleAuth(req, res, s, url);
   } catch (e) {
     if (!res.headersSent) send(res, e.status || 400, { error: e.message });
   }
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Reddit Cleaner running at http://localhost:${PORT}`);
+  console.log(`Reddit History Manager running at http://localhost:${PORT}`);
   if (!CLIENT_ID || !CLIENT_SECRET) console.log('⚠  REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET not set — copy .env.example to .env and fill them in.');
 });

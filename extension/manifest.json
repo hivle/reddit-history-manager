@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Reddit History Manager",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Back up, mass-edit and mass-delete your own Reddit posts and comments. Uses your existing reddit.com login \u2014 no API keys.",
   "action": {
     "default_title": "Open Reddit History Manager",
@@ -28,6 +28,7 @@
     "https://www.reddit.com/*",
     "https://*.redd.it/*",
     "https://*.redditmedia.com/*",
-    "https://i.imgur.com/*"
+    "https://i.imgur.com/*",
+    "https://*.giphy.com/*"
   ]
 }

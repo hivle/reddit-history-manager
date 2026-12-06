@@ -15,7 +15,9 @@
   </header>
 
   <main>
-    <div id="alert" class="alert hidden"></div>
+    <div id="alert" class="alert hidden" role="status" aria-live="polite"></div>
+
+    <section id="loading" class="center muted">Connecting to Reddit…</section>
 
     <!-- NOT LOGGED IN -->
     <section id="loginView" class="hidden">
@@ -38,8 +40,8 @@
           <div class="row wrap">
             <label class="check"><input type="checkbox" id="scanPosts" checked> Posts</label>
             <label class="check"><input type="checkbox" id="scanComments" checked> Comments</label>
-            <label class="check" title="Reddit listings stop at about 1000 items. Deep scan merges several sort orders to find older items past that limit.">
-              <input type="checkbox" id="scanDeep" checked> Deep scan (gets past the 1000-item limit)</label>
+            <label class="check" title="Reddit listings stop at about 1000 items. If you have more than that, deep scan also looks through other sort orders to find older items.">
+              <input type="checkbox" id="scanDeep" checked> Deep scan (finds more if you have over 1000)</label>
           </div>
           <button id="scanBtn" class="btn primary">Scan my account</button>
         </div>
@@ -83,7 +85,7 @@
         <div class="tablewrap" id="tableWrap">
           <table>
             <thead><tr>
-              <th class="cb"><input type="checkbox" id="pageCb" title="Select this page"></th>
+              <th class="cb"><input type="checkbox" id="pageCb" title="Select this page" aria-label="Select this page"></th>
               <th>Type</th><th>Subreddit</th><th>Content</th><th class="num">Score</th><th>Date</th>
             </tr></thead>
             <tbody id="rows"><tr><td colspan="6" class="empty">Scan your account to see your posts and comments.</td></tr></tbody>
@@ -99,9 +101,21 @@
       <div class="grid">
         <div class="card">
           <h2>4a. Back up</h2>
-          <p class="muted small">Saves one <code>.zip</code> to <code>Downloads/reddit-backups/</code>. Open <code>index.html</code> inside it to read everything offline. It also has JSON and CSV files.</p>
+          <fieldset class="formats">
+            <legend>Format</legend>
+            <label class="fmt"><input type="radio" name="bkFormat" value="html" checked>
+              <span><b>Web page</b> <span class="rec">easiest</span><br><span class="muted small">One .html file. Double-click to open it in any browser: search, images and threads built in.</span></span></label>
+            <label class="fmt"><input type="radio" name="bkFormat" value="zip">
+              <span><b>ZIP archive</b><br><span class="muted small">The web page plus separate image files, a spreadsheet and the raw data. Best for very big backups.</span></span></label>
+            <label class="fmt"><input type="radio" name="bkFormat" value="csv">
+              <span><b>Spreadsheet</b> (.csv)<br><span class="muted small">Text only. Opens in Excel, Numbers or Google Sheets.</span></span></label>
+            <label class="fmt"><input type="radio" name="bkFormat" value="json">
+              <span><b>Data</b> (.json)<br><span class="muted small">Text only, everything Reddit sends. For programmers.</span></span></label>
+          </fieldset>
           <div class="opts">
-            <label class="check"><input type="checkbox" id="bkMedia" checked> Images &amp; videos (actual files, not just links)</label>
+            <span class="muted small">Include:</span>
+            <label class="check"><input type="checkbox" id="bkMedia" checked> Images &amp; videos (the actual files, with sound)</label>
+            <label class="check sub"><input type="checkbox" id="bkCtxMedia"> …also from the posts and comments you replied to (can be large)</label>
             <label class="check"><input type="checkbox" id="bkContext" checked> What each comment replied to (the post + parent comment)</label>
             <label class="check"><input type="checkbox" id="bkThreads"> Whole threads: every comment on each post (slower)</label>
           </div>
@@ -112,36 +126,47 @@
           <label class="threadurl">Save any thread by link
             <span class="row"><input id="threadUrl" placeholder="https://www.reddit.com/r/…/comments/…"><button id="threadBtn" class="btn">Save thread</button></span>
           </label>
-          <p class="muted small">These options also apply to the automatic backup made before edits and deletes.</p>
+          <p class="muted small">Backups go to <code>Downloads/reddit-backups/</code>. These choices are also used for the automatic backup before edits and deletes. If Chrome asks where to save a file, pick a place: nothing is changed until the backup is saved.</p>
         </div>
 
         <div class="card">
-          <h2>4b. Edit or delete selected</h2>
+          <h2>4b. Edit or delete selected <span id="selInfo" class="muted small"></span></h2>
           <label>Replacement text (for edits) — <code>{random}</code> inserts random characters
             <textarea id="editText" rows="2">This content has been removed by the author.</textarea>
           </label>
-          <label class="inline">Pause between requests
-            <input id="delay" type="number" min="0" max="60000" step="100" value="1000"> ms</label>
+          <label class="inline">Pause between changes
+            <input id="delay" type="number" min="500" max="60000" step="100" value="1000"> ms</label>
           <div class="row wrap">
             <button class="btn" data-action="edit">Edit</button>
             <button class="btn danger" data-action="edit_delete">Edit, then delete</button>
             <button class="btn danger" data-action="delete">Delete</button>
           </div>
-          <p class="muted small">A backup of the affected items (with the options on the left) is always saved to <code>Downloads/reddit-backups/</code> first; if it fails, nothing is changed. Keep this tab open while it runs. Link posts and archived items can't be edited, only deleted.</p>
+          <p class="muted small">A backup of the affected items is saved first; if it can't be saved, nothing is changed. Afterwards the app checks with Reddit that every change went through. Link posts and archived items can't be edited, only deleted.</p>
         </div>
       </div>
 
       <div id="jobCard" class="card hidden">
         <div class="row between">
           <h2 id="jobTitle">Working…</h2>
-          <button id="cancelBtn" class="btn ghost small">Stop</button>
+          <div class="row">
+            <button id="showFileBtn" class="btn ghost small hidden">Show backup file</button>
+            <button id="cancelBtn" class="btn ghost small">Stop</button>
+          </div>
         </div>
-        <div class="progress"><div id="bar"></div></div>
+        <div class="progress" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100"><div id="bar"></div></div>
         <div id="jobStats" class="muted small"></div>
+        <div id="jobNote" class="notice warn small hidden"></div>
         <pre id="jobLog"></pre>
       </div>
     </section>
   </main>
+
+  <div id="statusBar" class="statusbar hidden" role="status">
+    <span id="statusText"></span>
+    <div class="progress mini"><div id="statusBarFill"></div></div>
+    <button id="statusDetails" class="btn ghost small">Details</button>
+    <button id="statusStop" class="btn ghost small">Stop</button>
+  </div>
 
   <dialog id="confirmDlg">
     <form method="dialog">
@@ -149,13 +174,13 @@
       <p id="cBody"></p>
       <label>Type <strong id="cWord"></strong> to confirm <input id="cInput" autocomplete="off"></label>
       <div class="row end">
-        <button value="cancel" class="btn ghost">Cancel</button>
+        <button type="button" id="cCancel" class="btn ghost">Cancel</button>
         <button value="ok" id="cOk" class="btn danger" disabled>Confirm</button>
       </div>
     </form>
   </dialog>
 
-  <script src="app.js"></script>
   <script src="backup.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>
