@@ -24,6 +24,8 @@ function createFakeReddit(opts = {}) {
     editErrors: opts.editErrors || {},               // fullname -> error code editusertext answers with
     blocked: !!opts.blocked,                         // answer everything with the "blocked by network security" page
     rateWindow: opts.rateWindow || null,             // { limit, seconds }: a strict Reddit-style request allowance
+    distrustExtension: !!opts.distrustExtension,     // the login only works for requests made inside a reddit.com page
+    distrusted: 0,                                   // requests from the extension page that were treated as logged out
     windowStart: 0,
     windowUsed: 0,
     got429: 0,
@@ -203,10 +205,16 @@ function createFakeReddit(opts = {}) {
     }
     const who = state.currentUser || user;
     const viaOAuth = (h.authorization || '').toLowerCase() === 'bearer tok';
-    const viaCookie = /reddit_session=abc/.test(h.cookie || '');
+    // Like a browser that keeps the login from extension pages (or a Reddit that distrusts them):
+    // requests the extension page makes itself arrive as "Sec-Fetch-Site: none" or with its Origin.
+    const fromExtension = h['sec-fetch-site'] === 'none' || /^chrome-extension:/.test(h.origin || '');
+    if (state.distrustExtension && fromExtension && /reddit\.com$/.test(u.hostname)) state.distrusted++;
+    const viaCookie = /reddit_session=abc/.test(h.cookie || '') && !(state.distrustExtension && fromExtension);
     const authed = state.loggedIn && (viaOAuth || viaCookie || opts.ignoreCookies);
     // The OAuth API (used by the web app) answers 401 to a token that no longer works.
     if (/^bearer /i.test(h.authorization || '') && !authed) return json(401, { message: 'Unauthorized', error: 401 });
+
+    if (u.pathname === '/robots.txt') return { status: 200, headers: { 'content-type': 'text/plain' }, body: 'User-agent: *\nDisallow: /\n' };
 
     // the normal web page for a post (where share links end up)
     if (/^\/r\/[^/]+\/comments\//.test(u.pathname) && !u.pathname.endsWith('.json')) {

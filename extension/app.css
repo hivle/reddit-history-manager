@@ -108,6 +108,11 @@ body { padding-bottom: 80px; }
 .opts label.check.sub { margin-left: 24px; }
 
 /* saved backups list (self-hosted web app) */
+details.import { margin-top: 14px; }
+details.import summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+details.import p { margin: 8px 0; }
+details.import a { color: var(--accent); }
+#exportNote .btn { margin-left: 6px; }
 details.saved { margin-top: 12px; }
 details.saved summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 details.saved ul { list-style: none; padding: 0; margin: 8px 0 0; max-height: 240px; overflow: auto; }

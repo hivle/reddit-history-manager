@@ -22,10 +22,12 @@
     "service_worker": "background.js"
   },
   "permissions": [
-    "downloads"
+    "downloads",
+    "scripting",
+    "storage"
   ],
   "host_permissions": [
-    "https://www.reddit.com/*",
+    "https://*.reddit.com/*",
     "https://*.redd.it/*",
     "https://*.redditmedia.com/*",
     "https://i.imgur.com/*",

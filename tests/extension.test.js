@@ -364,6 +364,72 @@ async function main() {
   check(fake.state.got429 === 0, `requests are spread out so Reddit never has to say "slow down" (${fake.state.got429} refused, ${fake.state.requests.length} requests in ${Math.round((Date.now() - t12) / 1000)}s)`);
   check(fake.count(/sort=top&t=(day|week|month|year)/) === 0, 'deep scan skips "top of the past week" etc. when the newest-first list already reaches further back');
 
+  // ---------------------------------------------------------------- 12b. Reddit data export: everything past the 1000 cap
+  fake = createFakeReddit({ bulkComments: 1100 });
+  fake.state.things.get('t1_b1099').author = '[deleted]'; // deleted since the export was made
+  await open();
+  await scan(false);
+  const totalNow = async () => Number(((await page.textContent('#counts')).match(/(\d+) total/) || [])[1]);
+  const listed12 = await totalNow();
+  const csvOf = (head, rows) => [head, ...rows].join('\r\n') + '\r\n';
+  const myComments = ['m1', 'm2', 'evil', 'arch', ...Array.from({ length: 1100 }, (_, i) => 'b' + i), 'zzunknown'];
+  const exportZip = path.join(OUT, 'export_tester_20261201.zip');
+  execFileSync('python3', ['-I', '-c', `
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
+    for name, text in json.loads(sys.stdin.read()):
+        z.writestr(name, text)
+`, exportZip], { input: JSON.stringify([
+    ['export_tester_20261201/comments.csv', csvOf('id,permalink,date,ip,subreddit,gildings,link,parent,body,media',
+      myComments.map((id) => `${id},https://www.reddit.com/r/AskReddit/comments/txt/x/${id}/,2025-01-01 00:00:00 UTC,,AskReddit,0,,t3_txt,"text, with ""quotes""",`))],
+    ['export_tester_20261201/posts.csv', csvOf('id,permalink,date,ip,subreddit,gildings,title,url,body',
+      ['img', 'gal', 'self', 'old', 'link'].map((id) => `${id},https://www.reddit.com/r/pics/comments/${id}/x/,2025-01-01 00:00:00 UTC,,pics,0,Title,,`))],
+    ['export_tester_20261201/saved_comments.csv', csvOf('id,permalink', ['par,https://www.reddit.com/r/AskReddit/comments/txt/x/par/'])],
+  ]) });
+  await page.evaluate(() => { document.getElementById('alert').textContent = ''; });
+  await page.setInputFiles('#importFile', exportZip);
+  await waitAlert(/Data export added|^Stopped/);
+  const log12b = await page.textContent('#jobLog');
+  check(listed12 === 1005 && await totalNow() === 1108 && /103 more items in the list \(1108 in total\)/.test(await alertText()),
+    `the data export adds the items Reddit's lists leave out (${listed12} listed, then ${await totalNow()}: ${await alertText()})`);
+  check(/1 are deleted already/.test(log12b) && /1 couldn't be found/.test(log12b) && !(await page.isVisible('#capNote')) && fake.count(/\/api\/info/) === 12,
+    'deleted and unknown items are left out, saved items of other people are ignored, and the 1000-item warning goes away');
+  await open(); // later, in a new tab: the export is remembered
+  check(/1,109 items are looked up again on every scan/.test(await page.textContent('#exportNote')), 'the data export is remembered for this account');
+  await scan(false);
+  check(await totalNow() === 1108, `a new scan includes the items from the data export (${await totalNow()})`);
+  await selectWhere((id) => id === 't1_b1050');
+  await act('[data-action=delete]');
+  await confirm('DELETE');
+  await waitAlert(/^(Done|Stopped)/);
+  await files();
+  await scan(false);
+  check(await totalNow() === 1107 && /1,108 items/.test(await page.textContent('#exportNote')), `an item deleted since then is left out of later scans (${await totalNow()})`);
+  await page.click('#forgetExport');
+  await scan(false);
+  check(await totalNow() === 1005 && await page.isVisible('#capNote'), `"Forget it" goes back to what Reddit lists (${await totalNow()})`);
+
+  // ---------------------------------------------------------------- 12c. the browser keeps the Reddit login from the extension page
+  const routeTabs = () => ctx.pages().filter((p) => /^https:\/\/www\.reddit\.com\/robots\.txt/.test(p.url()));
+  fake = createFakeReddit({ distrustExtension: true });
+  await open();
+  check(await page.isVisible('#appView') && (await page.textContent('#username')) === 'u/tester' && fake.state.distrusted > 0 && routeTabs().length === 1,
+    `when the browser keeps the login from the extension page, a reddit.com tab in the background is used instead (${fake.state.distrusted} direct requests refused, ${routeTabs().length} tab)`);
+  await scan(false);
+  check(/9 total/.test(await page.textContent('#counts')), `scanning works through the reddit.com tab (${await page.textContent('#counts')})`);
+  await selectWhere((id) => id === 't1_m1');
+  await act('[data-action=delete]');
+  await confirm('DELETE');
+  await waitAlert(/^(Done|Stopped)/);
+  await files();
+  check(fake.state.things.get('t1_m1').author === '[deleted]' && /all 1 changes went through/.test(await page.textContent('#jobLog')),
+    `deleting works through the reddit.com tab (${await alertText()})`);
+  fake = createFakeReddit({ distrustExtension: true, loggedIn: false });
+  await open();
+  await page.waitForTimeout(500);
+  check(await page.isVisible('#loginView') && routeTabs().length === 0,
+    `really logged out: the log-in screen, and no reddit.com tab is left open (${routeTabs().length})`);
+
   // ---------------------------------------------------------------- 13. the real chrome.downloads API
   fake = createFakeReddit();
   await open(false);

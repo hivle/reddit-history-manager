@@ -175,8 +175,125 @@ async function checkLogin(status = 401) {
   return fresh;
 }
 
+// ---------------------------------------------------------------- talking to Reddit through a reddit.com tab
+
+// Some browsers and settings (Brave Shields, strict tracking prevention, some work computers)
+// don't let this page use your Reddit login, or Reddit may not trust requests that come from an
+// extension page. Requests made inside a reddit.com tab always count as Reddit's own, so when the
+// direct way doesn't work, everything goes through such a tab instead: opened in the background,
+// and closed again when this page closes.
+const tabRoute = { on: false, tabId: null, opening: null };
+
+function waitForTabLoad(tabId, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const t = timer(timeoutMs);
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      t.cancel();
+      if (err) reject(err); else resolve();
+    };
+    const onUpdated = (id, info) => { if (id === tabId && info.status === 'complete') finish(); };
+    const onRemoved = (id) => { if (id === tabId) finish(new Error('the reddit.com tab was closed')); };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    t.promise.then(() => finish(new Error('the reddit.com tab took too long to open')));
+    chrome.tabs.get(tabId).then((tab) => { if (tab.status === 'complete') finish(); }, () => finish(new Error('the reddit.com tab was closed')));
+  });
+}
+
+// The background reddit.com tab, opened (again) if needed.
+async function routeTab() {
+  if (tabRoute.tabId !== null && !tabRoute.opening) {
+    try {
+      const tab = await chrome.tabs.get(tabRoute.tabId);
+      if (/^https:\/\/www\.reddit\.com\//.test(tab.url || '')) {
+        if (tab.status !== 'complete') await waitForTabLoad(tab.id);
+        return tab.id;
+      }
+    } catch {}
+    closeRouteTab();
+  }
+  if (!tabRoute.opening) {
+    tabRoute.opening = (async () => {
+      const tab = await chrome.tabs.create({ url: REDDIT + '/robots.txt', active: false });
+      tabRoute.tabId = tab.id;
+      chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+      await waitForTabLoad(tab.id);
+      return tab.id;
+    })().finally(() => { tabRoute.opening = null; });
+  }
+  return tabRoute.opening;
+}
+
+function closeRouteTab() {
+  if (tabRoute.tabId !== null) {
+    try { chrome.tabs.remove(tabRoute.tabId).catch(() => {}); } catch {}
+  }
+  tabRoute.tabId = null;
+}
+window.addEventListener('pagehide', closeRouteTab);
+
+// One request made from inside the reddit.com tab. Answers like http(url, init, …, r => r.text()).
+async function httpViaTab(url, init, timeoutMs = 60000) {
+  const tabId = await routeTab();
+  const run = chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'ISOLATED',
+    args: [String(url), init.method || 'GET', init.headers || {}, init.body === undefined ? null : String(init.body)],
+    func: async (u, m, h, b) => {
+      try {
+        const r = await fetch(u, { method: m, headers: h, body: b, credentials: 'same-origin', cache: 'no-store' });
+        const keep = ['x-ratelimit-remaining', 'x-ratelimit-used', 'x-ratelimit-reset', 'retry-after', 'content-type'];
+        return { status: r.status, url: r.url, headers: keep.map((k) => [k, r.headers.get(k)]).filter((kv) => kv[1] !== null), text: await r.text() };
+      } catch (e) {
+        return { error: String((e && e.message) || e) };
+      }
+    },
+  });
+  const t = timer(timeoutMs);
+  let out;
+  try {
+    const results = await Promise.race([run, t.promise.then(() => { throw new Error('the request timed out'); })]);
+    out = results && results[0] && results[0].result;
+  } catch (e) {
+    // The tab was closed, went to another site, or hangs: start with a fresh one next time.
+    closeRouteTab();
+    throw new Error((e && e.message) || 'the reddit.com tab didn\'t answer');
+  } finally {
+    t.cancel();
+  }
+  if (!out) { closeRouteTab(); throw new Error('the reddit.com tab didn\'t answer'); }
+  if (out.error) throw new Error(out.error);
+  return { res: { status: out.status, ok: out.status >= 200 && out.status < 300, url: out.url, headers: new Headers(out.headers) }, body: out.text };
+}
+
+// Can a reddit.com tab use the login where this page couldn't? If so, all requests go through
+// it from now on. Otherwise the tab is closed again.
+async function tryTabRoute() {
+  if (tabRoute.on || !(chrome.scripting && chrome.tabs)) return false;
+  try {
+    const { res, body } = await httpViaTab(REDDIT + '/api/me.json?raw_json=1', { method: 'GET', headers: { Accept: 'application/json' } }, 30000);
+    const d = res.ok ? (JSON.parse(body) || {}).data : null;
+    if (d && d.name && d.modhash && !(me && d.name.toLowerCase() !== me.name.toLowerCase())) {
+      tabRoute.on = true;
+      if (me) me.modhash = d.modhash;
+      const msg = 'Your browser doesn\'t let this page use your Reddit login directly, so it now talks to Reddit through a reddit.com tab in the background. Leave that tab open; it closes when you close this page.';
+      if (job && job.status === 'running') logJob(msg); else showAlert(msg, true);
+      return true;
+    }
+  } catch {}
+  closeRouteTab();
+  return false;
+}
+
 async function reddit(method, path, params = {}) {
   let loginChecked = false;
+  let triedTab = false;
+  let switchedHere = false;
   for (let attempt = 0; ; attempt++) {
     if (job && job.cancel) throw cancelError();
     await waitForTurn();
@@ -195,7 +312,7 @@ async function reddit(method, path, params = {}) {
     let res;
     let text;
     try {
-      ({ res, body: text } = await http(url, init, 60000, (r) => r.text()));
+      ({ res, body: text } = tabRoute.on ? await httpViaTab(url, init) : await http(url, init, 60000, (r) => r.text()));
     } catch (e) {
       if (job && job.cancel) throw cancelError();
       const inJob = !!(job && job.status === 'running');
@@ -231,7 +348,13 @@ async function reddit(method, path, params = {}) {
       note('');
       continue;
     }
-    if ((!res.ok || /^\s*</.test(text || '')) && BLOCK_PAGE.test(text || '')) throw blockedError();
+    if ((!res.ok || /^\s*</.test(text || '')) && BLOCK_PAGE.test(text || '')) {
+      if (!triedTab && path !== '/api/me.json') { // (fetchMe tries the tab for /api/me.json itself)
+        triedTab = true;
+        if (await tryTabRoute()) continue;
+      }
+      throw blockedError();
+    }
     if (res.status === 401 || res.status === 403) {
       if (path === '/api/me.json') throw authError(res.status);
       // Logged out, switched accounts, or just not allowed? Ask Reddit who we are.
@@ -240,6 +363,12 @@ async function reddit(method, path, params = {}) {
         await checkLogin(res.status);
         if (method === 'POST') continue; // same account: retry once with the fresh modhash
       }
+      // Still refused, although logged in: maybe only requests from this page are. Try once from a reddit.com tab.
+      if (method === 'POST' && !triedTab) {
+        triedTab = true;
+        if (await tryTabRoute()) { switchedHere = true; continue; }
+      }
+      if (switchedHere) { tabRoute.on = false; closeRouteTab(); } // the tab didn't help either: a real refusal
       throw Object.assign(new Error(method === 'POST'
         ? `Reddit refused this change (HTTP ${res.status}), although you're still logged in as u/${me.name}.`
         : `Reddit refused access (HTTP ${res.status}). It may be private, quarantined or removed.`), { refused: true });
@@ -258,9 +387,21 @@ async function reddit(method, path, params = {}) {
   }
 }
 
+// Who is logged in to Reddit in this browser? null if nobody is.
 async function fetchMe() {
-  const data = await reddit('GET', '/api/me.json', { raw_json: 1 });
-  const d = data && data.data;
+  let d = null;
+  let failure = null;
+  try {
+    const data = await reddit('GET', '/api/me.json', { raw_json: 1 });
+    d = data && data.data;
+  } catch (e) {
+    if (e.cancelled || !e.auth) throw e; // a network problem: say so, rather than "log in"
+    failure = e;
+  }
+  // No login here (or no modhash, which every change needs)? The browser may only be keeping it
+  // from this page: ask from inside a reddit.com tab before saying you're logged out.
+  if (!(d && d.name && d.modhash) && !tabRoute.on && await tryTabRoute()) return fetchMe();
+  if (failure) throw failure;
   return d && d.name ? { name: d.name, modhash: d.modhash || '' } : null;
 }
 
@@ -407,7 +548,7 @@ async function safetyBackup(j, arr, action) {
 
 // ---------------------------------------------------------------- jobs
 
-const JOB_NAMES = { backup: 'Backing up', scan: 'Scanning', edit: 'Editing', delete: 'Deleting', edit_delete: 'Editing & deleting' };
+const JOB_NAMES = { backup: 'Backing up', scan: 'Scanning', import: 'Adding your data export', edit: 'Editing', delete: 'Deleting', edit_delete: 'Editing & deleting' };
 
 function logJob(msg) {
   if (!job) return;
@@ -460,18 +601,20 @@ async function runJob(type, total, fn) {
   job.phase = null;
   job.note = '';
   const j = job;
-  if (type === 'scan') {
-    logJob(`${j.status === 'done' ? 'Finished' : 'Stopped'}: ${items.size} items found.`);
+  if (type === 'scan' || type === 'import') {
+    logJob(`${j.status === 'done' ? 'Finished' : 'Stopped'}: ${items.size} items ${type === 'scan' ? 'found' : 'in the list'}.`);
   } else if (type !== 'backup') {
     logJob(`Finished: ${j.ok} ok, ${j.failed} failed, ${j.skipped} skipped.`);
   }
   invalidate('list');
 
   if (j.status === 'error') {
-    const changed = type === 'scan' || type === 'backup' ? '' : j.ok ? ` ${j.ok} item(s) were changed before this happened.` : ' Nothing was changed.';
+    const changed = type === 'scan' || type === 'import' || type === 'backup' ? '' : j.ok ? ` ${j.ok} item(s) were changed before this happened.` : ' Nothing was changed.';
     showAlert(`Stopped: ${j.error}${/[.!?]$/.test(j.error) ? '' : '.'}${changed}`);
   } else if (type === 'scan') {
     showAlert(j.status === 'done' ? `Scan complete: ${items.size} items found.` : `Scan stopped early: ${items.size} items found so far.`, j.status === 'done');
+  } else if (type === 'import') {
+    showAlert(j.status === 'done' ? `Data export added: ${j.found} more items in the list (${items.size} in total).` : `Stopped: ${j.found} items from your data export were added so far.`, j.status === 'done');
   } else if (type === 'backup') {
     showAlert(j.status === 'done' ? 'Backup saved to Downloads/reddit-backups/.' : 'Backup stopped — nothing was saved.', j.status === 'done');
   } else {
@@ -539,8 +682,111 @@ async function runScan(j, { posts, comments, deep }) {
       await listing(src, sort, t);
     }
   }
+  // Reddit's lists leave out older items, so the ones from your data export are looked up directly.
+  const extra = [...exportIds].filter((id) => !found.has(id) && (id.startsWith('t3_') ? posts : comments));
+  if (extra.length && !j.cancel) {
+    const r = await lookupMine(j, extra, 'Looking up the items from your data export');
+    for (const it of r.mine) found.set(it.id, it);
+    j.found = found.size;
+    if (r.deleted.length || r.others.length) {
+      for (const id of [...r.deleted, ...r.others]) exportIds.delete(id);
+      await saveExportIds();
+    }
+    logJob(`Items from your data export: ${r.mine.length} found` + (r.deleted.length ? `, ${r.deleted.length} deleted since` : '')
+      + (r.missing.length ? `, ${r.missing.length} not found on Reddit` : '') + ` — ${found.size} total`);
+    invalidate('list');
+  }
   scanInfo = { capped: [...capped], deep, partial: !!j.cancel };
-  if (capped.size) logJob(`Reddit's 1000-item listing limit was reached for your ${[...capped].join(' and ')} — some older items may not be listed yet.`);
+  if (capped.size && !exportIds.size) logJob(`Reddit's 1000-item listing limit was reached for your ${[...capped].join(' and ')} — some older items may not be listed yet.`);
+}
+
+// ---------------------------------------------------------------- your Reddit data export
+
+// Ids (t1_…/t3_…) from your data export, minus the ones found deleted since. Reddit's own lists
+// stop at about 1000 items, so these are looked up directly on every scan. Kept per account.
+let exportIds = new Set();
+const exportKey = () => 'exportIds:' + me.name.toLowerCase();
+
+async function loadExportIds() {
+  exportIds = new Set();
+  try {
+    const got = await chrome.storage.local.get(exportKey());
+    for (const id of got[exportKey()] || []) exportIds.add(id);
+  } catch {}
+  if (exportIds.size) $('importBox').open = true;
+  renderExportNote();
+}
+
+async function saveExportIds() {
+  try {
+    if (exportIds.size) await chrome.storage.local.set({ [exportKey()]: [...exportIds] });
+    else await chrome.storage.local.remove(exportKey());
+  } catch {}
+  renderExportNote();
+}
+
+function renderExportNote() {
+  $('exportNote').classList.toggle('hidden', !exportIds.size);
+  $('exportText').textContent = `Your data export is remembered: its ${exportIds.size.toLocaleString('en-US')} items are looked up again on every scan.`;
+}
+
+// Looks items up on Reddit by id, 100 per request. Sorts them into the ones that are still
+// yours (with fresh details), deleted ones, ones Reddit doesn't return, and anyone else's.
+// Stops early, with what it has, when the job is stopped.
+async function lookupMine(j, ids, text) {
+  const out = { mine: [], deleted: [], missing: [], others: [], checked: 0 };
+  const myName = me.name.toLowerCase();
+  j.phase = { text, done: 0, total: ids.length };
+  invalidate('job');
+  for (let i = 0; i < ids.length && !j.cancel; i += 100) {
+    const batch = ids.slice(i, i + 100);
+    const data = await reddit('GET', '/api/info.json', { id: batch.join(','), raw_json: 1 });
+    const seen = new Set();
+    for (const c of (data && data.data && data.data.children) || []) {
+      const it = normalize(c);
+      if (!it || !batch.includes(it.id)) continue;
+      seen.add(it.id);
+      const author = String(c.data.author || '').toLowerCase();
+      if (author === myName) out.mine.push(it);
+      else if (!author || author === '[deleted]') out.deleted.push(it.id);
+      else out.others.push(it.id);
+    }
+    for (const id of batch) if (!seen.has(id)) out.missing.push(id);
+    out.checked = Math.min(i + 100, ids.length);
+    j.phase.done = out.checked;
+    invalidate('job');
+  }
+  j.phase = null;
+  return out;
+}
+
+async function runImport(j, files) {
+  j.phase = { text: 'Reading your data export', done: 0, total: 1 };
+  invalidate('job');
+  const exp = await ExportKit.readExport(files);
+  j.phase = null;
+  if (!exp.read.length) {
+    throw new Error('That doesn\'t look like a Reddit data export: there is no posts.csv or comments.csv in it. Pick the .zip file from Reddit\'s email (no need to unzip it), or the posts.csv and comments.csv files inside it.');
+  }
+  logJob(`Read ${exp.read.join(', ')}: ${exp.posts.length} posts and ${exp.comments.length} comments.`);
+  const ids = [...exp.posts.map((id) => 't3_' + id), ...exp.comments.map((id) => 't1_' + id)];
+  if (!ids.length) return;
+  const r = await lookupMine(j, ids, 'Looking up your items on Reddit');
+  let added = 0;
+  for (const it of r.mine) {
+    if (!items.has(it.id)) added++;
+    items.set(it.id, it);
+  }
+  j.found = added;
+  // Remember what was checked, except what is deleted already or turned out not to be yours.
+  const drop = new Set([...r.deleted, ...r.others]);
+  for (const id of ids.slice(0, r.checked)) if (!drop.has(id)) exportIds.add(id);
+  await saveExportIds();
+  logJob(`${r.mine.length} are on Reddit (${added} weren't in the list yet)`
+    + (r.deleted.length ? `, ${r.deleted.length} are deleted already` : '')
+    + (r.missing.length ? `, ${r.missing.length} couldn't be found (removed by Reddit, or in a private or banned subreddit)` : '')
+    + (r.others.length ? `, ${r.others.length} aren't yours and were left out` : '') + '.');
+  invalidate('list');
 }
 
 function randomText(len = 24) {
@@ -863,7 +1109,7 @@ function renderTable() {
   let cap = '';
   if (scanInfo && scanInfo.partial && !(job && job.status === 'running' && job.type === 'scan')) {
     cap = 'The last scan stopped early, so this list may be incomplete. Scan again to see everything.';
-  } else if (scanInfo && scanInfo.capped.length) {
+  } else if (scanInfo && scanInfo.capped.length && !exportIds.size) {
     cap = `Reddit only lists about 1000 of your ${scanInfo.capped.join(' and ')}, so older ones may be missing here.` +
       (scanInfo.deep ? '' : ' Turn on Deep scan to find more.') +
       ' To find everything, add your Reddit data export in step 1.';
@@ -909,6 +1155,7 @@ function renderJob() {
   if (ph) stats = `${ph.text}… ${ph.done}/${ph.total}`;
   else if (job.type === 'backup') stats = running ? 'Preparing…' : '';
   else if (job.type === 'scan') stats = `${job.done}/${job.total || '?'} listings · ${job.found} items found`;
+  else if (job.type === 'import') stats = running ? 'Starting…' : `${job.found} items added`;
   else {
     stats = `${job.done}/${job.total} processed · ${job.ok} ok · ${job.failed} failed · ${job.skipped} skipped`;
     if (running && job.actionStartedAt && job.done >= 3 && job.done < job.total) {
@@ -931,7 +1178,7 @@ function renderJob() {
   $('cancelBtn').classList.toggle('hidden', !running);
   $('cancelBtn').disabled = !!job.cancel;
   $('showFileBtn').classList.toggle('hidden', running || lastBackupId === null);
-  document.querySelectorAll('[data-action], [data-backup], #scanBtn, #threadBtn').forEach((b) => { b.disabled = running; });
+  document.querySelectorAll('[data-action], [data-backup], #scanBtn, #threadBtn, #importBtn').forEach((b) => { b.disabled = running; });
   document.title = running ? `${pct}% · ${JOB_NAMES[job.type]} — Reddit History Manager` : 'Reddit History Manager';
 
   // Always-visible status bar at the bottom of the window while something runs.
@@ -1000,6 +1247,20 @@ $('clearFilters').addEventListener('click', () => {
   $('fType').value = '';
   page = 0;
   applyFilters();
+});
+
+$('importBtn').addEventListener('click', () => $('importFile').click());
+$('importFile').addEventListener('change', (e) => {
+  const files = [...e.target.files];
+  e.target.value = ''; // so picking the same file again still counts
+  if (files.length) runJob('import', 0, (j) => runImport(j, files));
+});
+$('forgetExport').addEventListener('click', async () => {
+  if (job && job.status === 'running') return showAlert('Please wait — something is already running.');
+  exportIds = new Set();
+  await saveExportIds();
+  invalidate('table');
+  showAlert('Your data export is forgotten: scans only show what Reddit lists again.', true);
 });
 
 $('scanBtn').addEventListener('click', () => {
@@ -1150,6 +1411,7 @@ async function init() {
   $('appView').classList.remove('hidden');
   $('userbox').classList.remove('hidden');
   $('username').textContent = 'u/' + me.name;
+  await loadExportIds();
   invalidate('list');
 }
 

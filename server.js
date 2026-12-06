@@ -19,7 +19,11 @@ const HOST = process.env.HOST || '127.0.0.1';
 const CLIENT_ID = process.env.REDDIT_CLIENT_ID || '';
 const CLIENT_SECRET = process.env.REDDIT_CLIENT_SECRET || '';
 const REDIRECT_URI = process.env.REDDIT_REDIRECT_URI || `http://localhost:${PORT}/auth/callback`;
-const USER_AGENT = process.env.REDDIT_USER_AGENT || 'web:reddit-history-manager:1.2.0 (self-hosted personal tool)';
+const VERSION = '1.2.0';
+const USER_AGENT = process.env.REDDIT_USER_AGENT || `web:reddit-history-manager:${VERSION} (self-hosted personal tool)`;
+// Reddit asks API clients to name the account they act for: "(by /u/name)".
+const userAgent = (s) => process.env.REDDIT_USER_AGENT || (s && s.user && s.user.name
+  ? `web:reddit-history-manager:${VERSION} (by /u/${s.user.name})` : USER_AGENT);
 const WWW = process.env.REDDIT_WWW_BASE || 'https://www.reddit.com';
 const OAUTH = process.env.REDDIT_OAUTH_BASE || 'https://oauth.reddit.com';
 const SCOPES = 'identity history read edit';
@@ -279,7 +283,7 @@ async function reddit(s, method, pathname, params = {}, job = null) {
         method,
         headers: {
           Authorization: `bearer ${s.auth.access}`,
-          'User-Agent': USER_AGENT,
+          'User-Agent': userAgent(s),
           ...(body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
         },
         body,

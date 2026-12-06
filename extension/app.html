@@ -29,6 +29,7 @@
           <li>Come back to this tab and click Retry.</li>
         </ol>
         <button id="retryBtn" class="btn primary block">Retry</button>
+        <p class="muted small">Already logged in on reddit.com? Then Reddit may be blocking this network: turn off any VPN, proxy or iCloud Private Relay for reddit.com, then click Retry.</p>
       </div>
     </section>
 
@@ -44,6 +45,17 @@
               <input type="checkbox" id="scanDeep" checked> Deep scan (finds more if you have over 1000)</label>
           </div>
           <button id="scanBtn" class="btn primary">Scan my account</button>
+          <details id="importBox" class="import">
+            <summary>More than 1000 posts or comments? Add your Reddit data export</summary>
+            <p class="muted small">Reddit only lists your newest 1000 or so, but your data export lists everything.
+              Ask for it at <a href="https://www.reddit.com/settings/data-request" target="_blank" rel="noopener">reddit.com/settings/data-request</a>;
+              Reddit emails you a link to a .zip file, which can take a few days. Pick that file here, no need to unzip it.
+              Every item is looked up on Reddit again, so only what's still there is added.</p>
+            <button id="importBtn" class="btn">Add data export…</button>
+            <input type="file" id="importFile" accept=".zip,.csv" multiple hidden>
+            <p id="exportNote" class="muted small hidden"><span id="exportText"></span>
+              <button id="forgetExport" class="btn ghost small">Forget it</button></p>
+          </details>
         </div>
 
         <div class="card">
@@ -181,6 +193,7 @@
   </dialog>
 
   <script src="backup.js"></script>
+  <script src="export-reader.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
