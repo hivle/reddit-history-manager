@@ -22,9 +22,15 @@ function createFakeReddit(opts = {}) {
     switchUserAfterPosts: opts.switchUserAfterPosts || 0, // after N POSTs, the browser is logged in as someone else
     editRateLimit: opts.editRateLimit || 0,          // the first N edits get Reddit's RATELIMIT error
     editErrors: opts.editErrors || {},               // fullname -> error code editusertext answers with
+    lockedEdits: new Set(opts.lockedEdits || []),     // fullnames whose edits Reddit refuses with a 403 (taken down, locked)
+    loggedOutPost403: !!opts.loggedOutPost403,       // answer changes made without a login with a 403 instead of Reddit's usual 200 + USER_REQUIRED
     blocked: !!opts.blocked,                         // answer everything with the "blocked by network security" page
     rateWindow: opts.rateWindow || null,             // { limit, seconds }: a strict Reddit-style request allowance
     distrustExtension: !!opts.distrustExtension,     // the login only works for requests made inside a reddit.com page
+    webAppKeys: !!opts.webAppKeys,                   // the app keys are a "web app": no username/password login
+    tokenHiccups: opts.tokenHiccups || 0,            // the next N login-service requests get an HTML 503 page
+    mediaErrors: opts.mediaErrors || {},              // media file path -> HTTP status it answers with (e.g. a 503 that doesn't go away)
+    expireToken: false,                              // the next OAuth API request answers 401 (token ran out)
     distrusted: 0,                                   // requests from the extension page that were treated as logged out
     windowStart: 0,
     windowUsed: 0,
@@ -36,7 +42,8 @@ function createFakeReddit(opts = {}) {
     n: 0,
   };
   const now = 1760000000;
-  const add = (kind, d) => { state.things.set(d.name, { ...d, _kind: kind }); return d; };
+  // _owner: who wrote it (stays when it's deleted, like Reddit's own precomputed listings)
+  const add = (kind, d) => { state.things.set(d.name, { ...d, _kind: kind, _owner: d.author }); return d; };
 
   // ---- the user's own posts (various media types)
   const post = (id, extra) => add('t3', {
@@ -94,10 +101,11 @@ function createFakeReddit(opts = {}) {
   // ---- bulk comments to exceed the 1000 listing cap if asked
   for (let i = 0; i < (opts.bulkComments || 0); i++) {
     comment('b' + i, 'txt', 't3_txt', user, 'bulk comment ' + i, { score: i % 50, created_utc: now - 86400 * (40 + i) });
+    // deletedBulk: the newest N of them were deleted earlier (they leave gaps in the listings)
+    if (i < (opts.deletedBulk || 0)) Object.assign(state.things.get('t1_b' + i), { author: '[deleted]', body: '[deleted]' });
   }
 
-  const mine = (kind) => [...state.things.values()].filter((d) => d._kind === kind && d.author === user);
-  const strip = (d) => { const { _kind, ...rest } = d; return { kind: _kind, data: rest }; };
+  const strip = (d) => { const { _kind, _owner, ...rest } = d; return { kind: _kind, data: rest }; };
   const listing = (children, after = null) => ({ kind: 'Listing', data: { children, after } });
 
   function threadChildren(linkId) {
@@ -166,7 +174,10 @@ function createFakeReddit(opts = {}) {
     // media hosts
     if (/(^|\.)redd\.it$|imgur\.com$|giphy\.com$/.test(u.hostname)) {
       const nope = { status: 403, headers: { 'content-type': 'application/xml' }, body: '<Error>AccessDenied</Error>' };
+      if (state.mediaErrors[u.pathname]) return { status: state.mediaErrors[u.pathname], headers: { 'content-type': 'text/plain' }, body: 'try again later' };
       if (u.hostname === 'v.redd.it') {
+        // a link to a video (not to one of its files) leads to its post
+        if (/^\/vidpost\/?$/.test(u.pathname)) return { status: 301, headers: { location: 'https://www.reddit.com/r/videos/comments/vid/funny_video/' }, body: '' };
         if (u.pathname === '/iv1/DASHPlaylist.mpd') return { status: 200, headers: { 'content-type': 'application/dash+xml' }, body: MPD };
         if (/\.mpd$/.test(u.pathname)) return nope;                              // older video: no playlist, file names are guessed
         if (/^\/iv1\/DASH_/.test(u.pathname)) return nope;                      // newer video: only the playlist's CMAF_ files exist
@@ -179,9 +190,8 @@ function createFakeReddit(opts = {}) {
       return { status: 200, headers: { 'content-type': 'image/png' }, body: PNG };
     }
 
-    if (state.blocked && /reddit\.com$/.test(u.hostname)) {
-      return { status: 403, headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<!doctype html><html><body><h1>whoa there, pardner!</h1><p>You\'ve been blocked by network security.</p><p>To continue, log in to your Reddit account or use your developer token</p></body></html>' };
-    }
+    const blockPage = { status: 403, headers: { 'content-type': 'text/html; charset=utf-8' }, body: '<!doctype html><html><body><h1>whoa there, pardner!</h1><p>You\'ve been blocked by network security.</p><p>To continue, log in to your Reddit account or use your developer token</p></body></html>' };
+    if (state.blocked && /reddit\.com$/.test(u.hostname)) return blockPage;
     if (state.rateLimitAt.has(state.n)) return json(429, { message: 'Too Many Requests', error: 429 }, { 'retry-after': '1', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1' });
     if (state.serverErrorAt.has(state.n)) return { status: 502, headers: { 'content-type': 'text/html' }, body: '<html>Bad gateway</html>' };
 
@@ -194,6 +204,11 @@ function createFakeReddit(opts = {}) {
     }
     if (p === '/api/v1/access_token') {
       if (!h.authorization) return json(401, { error: 401 });
+      if (state.tokenHiccups > 0) {
+        state.tokenHiccups--;
+        return { status: 503, headers: { 'content-type': 'text/html' }, body: '<html><body><h1>upstream connect error</h1></body></html>' };
+      }
+      if (state.webAppKeys && params.get('grant_type') === 'password') return json(400, { error: 'unauthorized_client' });
       if (params.get('grant_type') === 'password' && params.get('password') !== 'pw') return json(200, { error: 'invalid_grant' });
       if (params.get('grant_type') === 'refresh_token' && !state.loggedIn) return json(400, { error: 'invalid_grant' });
       return json(200, { access_token: 'tok', refresh_token: 'ref', expires_in: 3600, scope: 'identity history read edit' });
@@ -212,7 +227,11 @@ function createFakeReddit(opts = {}) {
     const viaCookie = /reddit_session=abc/.test(h.cookie || '') && !(state.distrustExtension && fromExtension);
     const authed = state.loggedIn && (viaOAuth || viaCookie || opts.ignoreCookies);
     // The OAuth API (used by the web app) answers 401 to a token that no longer works.
+    if (/^bearer /i.test(h.authorization || '') && state.expireToken) { state.expireToken = false; return json(401, { message: 'Unauthorized', error: 401 }); }
     if (/^bearer /i.test(h.authorization || '') && !authed) return json(401, { message: 'Unauthorized', error: 401 });
+    // Since October 2026 Reddit answers every .json request from someone who isn't logged in with
+    // its "blocked by network security" page.
+    if (!authed && u.hostname === 'www.reddit.com' && u.pathname.endsWith('.json')) return blockPage;
 
     if (u.pathname === '/robots.txt') return { status: 200, headers: { 'content-type': 'text/plain' }, body: 'User-agent: *\nDisallow: /\n' };
 
@@ -234,7 +253,12 @@ function createFakeReddit(opts = {}) {
     }
 
     if (method === 'POST') {
-      if (!authed) return json(403, { message: 'Forbidden', error: 403 });
+      if (!authed) {
+        // Reddit (r2) answers a change made without a login with HTTP 200 and the error USER_REQUIRED.
+        if (state.loggedOutPost403) return json(403, { message: 'Forbidden', error: 403 });
+        if (params.get('api_type') === 'json') return json(200, { json: { errors: [['USER_REQUIRED', 'Please log in to do that.', null]] } });
+        return json(200, { jquery: [[0, 1, 'call', ['body']], [1, 2, 'attr', 'find'], [2, 3, 'call', ['.error.USER_REQUIRED']], [3, 4, 'attr', 'show'], [4, 5, 'call', []], [5, 6, 'attr', 'text'], [6, 7, 'call', ['Please log in to do that.']]], success: false });
+      }
       if (viaCookie && !viaOAuth && params.get('uh') !== state.modhash && h['x-modhash'] !== state.modhash) return json(403, { message: 'Forbidden', error: 403 });
     }
 
@@ -242,12 +266,14 @@ function createFakeReddit(opts = {}) {
     if (lst) {
       if (!authed && method === 'GET' && opts.requireAuthForListings) return json(403, { error: 403 });
       const kind = lst[1] === 'submitted' ? 't3' : 't1';
-      let arr = mine(kind).filter((d) => d.author === user);
+      let arr = [...state.things.values()].filter((d) => d._kind === kind && d._owner === user);
       const sort = params.get('sort') || 'new';
       if (sort === 'top') arr.sort((a, b) => b.score - a.score || b.created_utc - a.created_utc);
       else if (sort === 'controversial') arr.sort((a, b) => a.score - b.score || a.created_utc - b.created_utc);
       else arr.sort((a, b) => b.created_utc - a.created_utc);
-      arr = arr.slice(0, 1000); // Reddit's listing cap
+      // Reddit's listings are worked out ahead of time and stop at about 1000 items; items deleted
+      // since then just drop out, and older ones don't move up to fill the gaps.
+      arr = arr.slice(0, 1000).filter((d) => d.author === user);
       const after = params.get('after');
       const start = after ? arr.findIndex((d) => d.name === after) + 1 : 0;
       const limit = Math.min(Number(params.get('limit')) || 25, 100);
@@ -258,7 +284,9 @@ function createFakeReddit(opts = {}) {
     if (p === '/api/info') {
       const ids = (params.get('id') || '').split(',').filter(Boolean);
       if (ids.length > 100) return json(400, { error: 'too many ids' });
-      return json(200, listing(ids.map((id) => state.things.get(id)).filter(Boolean).map(strip)));
+      // Like Reddit: a comment looked up by id doesn't carry the title of its post.
+      const noTitle = (t) => { if (t.kind === 't1') delete t.data.link_title; return t; };
+      return json(200, listing(ids.map((id) => state.things.get(id)).filter(Boolean).map(strip).map(noTitle)));
     }
 
     let m = p.match(/^\/comments\/([a-z0-9]+)(?:\/_\/([a-z0-9]+))?$/i);
@@ -278,12 +306,17 @@ function createFakeReddit(opts = {}) {
     }
 
     if (p === '/api/morechildren') {
-      // Like Reddit: only the shallowest of the requested comments are expanded in one call.
+      // Like Reddit: only the shallowest of the requested comments are expanded in one call, and at
+      // most 100. Top-level ones it didn't get to come back in a new "load more", others are left out.
       const depthOf = (d) => { let n = 0; let x = d; while (x && x.parent_id && x.parent_id.startsWith('t1_')) { n++; x = state.things.get(x.parent_id); } return n; };
       const kids = (params.get('children') || '').split(',').filter(Boolean).map((k) => state.things.get('t1_' + k)).filter(Boolean);
       const min = Math.min(...kids.map(depthOf));
       state.moreCalls = (state.moreCalls || 0) + 1;
-      return json(200, { json: { errors: [], data: { things: kids.filter((d) => depthOf(d) === min).map(strip) } } });
+      const now = kids.filter((d) => depthOf(d) === min).slice(0, 100);
+      const rest = kids.filter((d) => !now.includes(d));
+      const things = now.map(strip);
+      if (rest.length && depthOf(rest[0]) === 0) things.push({ kind: 'more', data: { id: rest[0].id, name: rest[0].name, parent_id: rest[0].parent_id, children: rest.map((d) => d.id), count: rest.length, depth: 0 } });
+      return json(200, { json: { errors: [], data: { things } } });
     }
 
     if (p === '/api/del' && method === 'POST') {
@@ -300,6 +333,7 @@ function createFakeReddit(opts = {}) {
       const id = params.get('thing_id');
       const d = state.things.get(id);
       if (!d) return json(200, { json: { errors: [['NO_THING_ID', 'id not found', 'thing_id']] } });
+      if (state.lockedEdits.has(id)) return json(403, { message: 'Forbidden', error: 403, explanation: 'this content is locked and can not be edited' });
       if (d.archived) return json(200, { json: { errors: [['TOO_OLD', "that's a piece of history now; it's too late to edit", 'thing_id']] } });
       if (state.editErrors[id] === 'TOO_OLD') return json(200, { json: { errors: [['TOO_OLD', "that's a piece of history now; it's too late to edit", 'thing_id']] } });
       if (state.editErrors[id]) return json(200, { json: { errors: [[state.editErrors[id], 'something went wrong, try again', 'thing_id']] } });

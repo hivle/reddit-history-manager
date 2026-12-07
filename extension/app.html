@@ -192,6 +192,18 @@
     </form>
   </dialog>
 
+  <dialog id="lostDlg">
+    <form method="dialog">
+      <h3>Some images or videos aren't in the backup</h3>
+      <p id="lBody"></p>
+      <div class="row end wrap">
+        <button value="stop" class="btn ghost">Stop</button>
+        <button value="anyway" class="btn danger">Change them anyway</button>
+        <button value="skip" id="lSkip" class="btn primary" autofocus>Leave those alone</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="backup.js"></script>
   <script src="export-reader.js"></script>
   <script src="app.js"></script>

@@ -157,10 +157,12 @@
     const posts = new Set();
     const comments = new Set();
     const read = [];
+    const kinds = new Set(); // 'posts' and/or 'comments': the files the export had
     const take = (res, name) => {
       if (!res.kind) return;
       for (const id of res.ids) (res.kind === 'post' ? posts : comments).add(id);
       read.push(name);
+      kinds.add(res.kind === 'post' ? 'posts' : 'comments');
     };
     for (const file of files) {
       const name = file.name || 'file';
@@ -187,7 +189,7 @@
         take(idsFromCSV(await file.text(), KINDS[name.toLowerCase()] || null), name);
       }
     }
-    return { posts: [...posts], comments: [...comments], read };
+    return { posts: [...posts], comments: [...comments], read, kinds: [...kinds] };
   }
 
   return { readExport, parseCSV, idsFromCSV, zipEntries };

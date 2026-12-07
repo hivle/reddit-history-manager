@@ -1,14 +1,15 @@
 {
   "name": "reddit-history-manager",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Back up, mass-edit and mass-delete your own Reddit posts and comments (Chrome extension and self-hosted web app)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node tests/export.test.js && node tests/extension.test.js && node tests/webapp.test.js",
+    "test": "node tests/backup.test.js && node tests/export.test.js && node tests/extension.test.js && node tests/webapp.test.js",
     "test:extension": "node tests/extension.test.js",
     "test:webapp": "node tests/webapp.test.js",
-    "test:export": "node tests/export.test.js"
+    "test:export": "node tests/export.test.js",
+    "test:backup": "node tests/backup.test.js"
   },
   "engines": {
     "node": ">=18"

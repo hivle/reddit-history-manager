@@ -19,7 +19,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const CLIENT_ID = process.env.REDDIT_CLIENT_ID || '';
 const CLIENT_SECRET = process.env.REDDIT_CLIENT_SECRET || '';
 const REDIRECT_URI = process.env.REDDIT_REDIRECT_URI || `http://localhost:${PORT}/auth/callback`;
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const USER_AGENT = process.env.REDDIT_USER_AGENT || `web:reddit-history-manager:${VERSION} (self-hosted personal tool)`;
 // Reddit asks API clients to name the account they act for: "(by /u/name)".
 const userAgent = (s) => process.env.REDDIT_USER_AGENT || (s && s.user && s.user.name
@@ -93,14 +93,18 @@ function parseCookies(req) {
 
 const sessions = new Map();
 
+const SESSION_DAYS = 7;
+
 function getSession(req, res) {
   const sid = parseCookies(req).rc_sid;
   let s = sid && sessions.get(sid);
   if (!s) {
     s = { id: randomId(), auth: null, user: null, items: new Map(), scanInfo: null, job: null, oauthState: null };
     sessions.set(s.id, s);
-    res.setHeader('Set-Cookie', `rc_sid=${s.id}; HttpOnly; SameSite=Lax; Path=/`);
   }
+  // The cookie lasts as long as the server keeps the session (renewed on every use), so after
+  // reopening the browser you're still logged in and can see, or stop, a job that's running.
+  res.setHeader('Set-Cookie', `rc_sid=${s.id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_DAYS * 86400}`);
   s.lastSeen = Date.now();
   return s;
 }
@@ -111,7 +115,7 @@ setInterval(() => {
   for (const [id, s] of sessions) {
     const idle = now - s.lastSeen;
     if (s.job && s.job.status === 'running') continue;
-    if (idle > (s.user ? 7 * 86400e3 : 3600e3)) sessions.delete(id);
+    if (idle > (s.user ? SESSION_DAYS * 86400e3 : 3600e3)) sessions.delete(id);
   }
 }, 600e3).unref();
 
@@ -120,23 +124,54 @@ setInterval(() => {
 function newJob(s, type, total) {
   s.job = {
     id: randomId(6), type, status: 'running', total, done: 0, ok: 0, failed: 0, skipped: 0, found: 0,
-    log: [], logSeq: 0, cancel: false, note: '', phase: null, files: [], removed: [], startedAt: Date.now(),
+    log: [], logSeq: 0, logHidden: 0, cancel: false, note: '', phase: null, files: [], removed: [], startedAt: Date.now(),
+    aborts: new Set(), // AbortControllers of the downloads in progress (Stop breaks them off)
   };
   return s.job;
+}
+
+// Lines that only report one routine step; when the log gets long, these go first, so the
+// backup's file name, its notes, failures and errors stay visible however long the job runs.
+const ROUTINE_LINE = /^\[[^\]]*\] (Deleted |Edited |Skipped |Posts, |Comments, )/;
+const LOG_MAX = 1000;
+
+function trimLog(log, max) {
+  if (log.length <= max * 1.1) return 0;
+  let drop = log.length - max;
+  const before = log.length;
+  const kept = [];
+  for (let i = 0; i < log.length; i++) {
+    if (drop > 0 && i < log.length - 50 && ROUTINE_LINE.test(log[i])) { drop--; continue; }
+    kept.push(log[i]);
+  }
+  if (drop > 0) kept.splice(1, drop); // still too long: drop the oldest lines (after the first one)
+  log.length = 0;
+  log.push(...kept);
+  return before - log.length;
 }
 
 function logJob(job, msg) {
   job.logSeq++;
   job.log.push(`[${new Date().toLocaleTimeString()}] ${msg}`);
-  if (job.log.length > 1000) job.log.splice(0, job.log.length - 1000);
+  job.logHidden += trimLog(job.log, LOG_MAX);
+}
+
+function stopJob(job) {
+  if (!job || job.status !== 'running' || job.cancel) return;
+  job.cancel = true;
+  for (const ctrl of job.aborts) { try { ctrl.abort(); } catch {} } // break off downloads right away
+  logJob(job, 'Stopping after the current step…');
 }
 
 const note = (job, msg) => { if (job) job.note = msg; };
 
+// Has the user pressed Stop? (Checking with Reddit what was changed still goes ahead after Stop.)
+const stopRequested = (job) => !!(job && job.cancel && !job.verifying);
+
 // A wait that ends early when the user presses Stop.
 async function pause(job, ms) {
   const end = Date.now() + ms;
-  while (!(job && job.cancel)) {
+  while (!stopRequested(job)) {
     const left = end - Date.now();
     if (left <= 0) return;
     await sleep(Math.min(left, 400));
@@ -169,6 +204,8 @@ function basicAuth() {
   return 'Basic ' + Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString('base64');
 }
 
+// One request to Reddit's login service. Problems that may go away by themselves (no connection,
+// Reddit's servers having a hiccup, "slow down") are marked `transient`; real refusals `auth`.
 async function tokenRequest(params) {
   let res;
   let text;
@@ -181,7 +218,11 @@ async function tokenRequest(params) {
     });
     text = await res.text();
   } catch (e) {
-    throw new Error(`Could not reach Reddit to log in (${e.message}). Check your internet connection, then try again.`);
+    const why = e.name === 'TimeoutError' ? 'it took too long' : (e.cause && e.cause.code) || e.message;
+    throw Object.assign(new Error(`Could not reach Reddit to log in (${why}). Check your internet connection, then try again.`), { transient: true });
+  }
+  if (res.status >= 500 || res.status === 429) {
+    throw Object.assign(new Error(`Reddit's login service had a hiccup (HTTP ${res.status}). Try again in a few minutes.`), { transient: true });
   }
   let data;
   try {
@@ -189,12 +230,14 @@ async function tokenRequest(params) {
   } catch {
     if (BLOCK_PAGE.test(text)) throw blockedError();
     if (res.status === 401 || res.status === 403) throw Object.assign(new Error(APP_REFUSED), { auth: true });
-    throw Object.assign(new Error(`Reddit's login page answered HTTP ${res.status}: ${text.replace(/\s+/g, ' ').slice(0, 200)}`), { auth: true });
+    throw Object.assign(new Error(`Reddit's login service sent an unexpected answer (HTTP ${res.status}). Try again in a few minutes.`), { transient: true });
   }
   if (!res.ok || data.error) {
     const grant = params.grant_type;
     let err = `Reddit login failed: ${data.error || 'HTTP ' + res.status}${data.error_description ? ' – ' + data.error_description : ''}`;
-    if (data.error === 'invalid_client' || data.error === 'unauthorized_client' || res.status === 401 || res.status === 403) {
+    if (grant === 'password' && data.error === 'unauthorized_client') {
+      err = 'These keys belong to a "web app". Username and password login only works with a "script" app; use the "Log in with Reddit" button instead.';
+    } else if (data.error === 'invalid_client' || data.error === 'unauthorized_client' || res.status === 401 || res.status === 403) {
       err = APP_REFUSED;
     } else if (data.error === 'invalid_grant' || res.status === 400) {
       if (grant === 'password') err = 'Reddit didn\'t accept the login: wrong username or password, or the 2FA code has expired (log in again with a fresh code).';
@@ -212,16 +255,33 @@ function applyToken(s, data) {
   s.auth.expiresAt = Date.now() + (Number(data.expires_in) || 3600) * 1000 - 60_000;
 }
 
-async function ensureToken(s) {
-  if (!s.auth) throw Object.assign(new Error('Not logged in'), { status: 401, auth: true });
-  if (s.auth.access && Date.now() < s.auth.expiresAt) return;
-  if (s.auth.mode === 'oauth' && s.auth.refresh) {
-    applyToken(s, await tokenRequest({ grant_type: 'refresh_token', refresh_token: s.auth.refresh }));
-  } else if (s.auth.mode === 'password') {
-    // A 2FA code can't be reused, so a 2FA password session needs a fresh login after about an hour.
-    applyToken(s, await tokenRequest({ grant_type: 'password', username: s.auth.username, password: s.auth.password }));
-  } else {
-    throw Object.assign(new Error('Your Reddit login has expired. Log in again.'), { status: 401, auth: true });
+// Renews the login when it's about to run out. During a job, problems that may go away by
+// themselves are retried a few times (Stop still works meanwhile).
+async function ensureToken(s, job = null) {
+  for (let attempt = 0; ; attempt++) {
+    if (!s.auth) throw Object.assign(new Error('Not logged in'), { status: 401, auth: true });
+    if (s.auth.access && Date.now() < s.auth.expiresAt) return;
+    let params;
+    if (s.auth.mode === 'oauth' && s.auth.refresh) {
+      params = { grant_type: 'refresh_token', refresh_token: s.auth.refresh };
+    } else if (s.auth.mode === 'password') {
+      // A 2FA code can't be reused, so a 2FA password session needs a fresh login after about an hour.
+      params = { grant_type: 'password', username: s.auth.username, password: s.auth.password };
+    } else {
+      throw Object.assign(new Error('Your Reddit login has expired. Log in again.'), { status: 401, auth: true });
+    }
+    try {
+      applyToken(s, await tokenRequest(params));
+      return;
+    } catch (e) {
+      const stopping = !!(job && job.cancel);
+      if (!e.transient || !job || attempt >= (stopping ? 1 : 5)) throw e;
+      const secs = Math.min(2 ** (attempt + 1), 60);
+      note(job, `Renewing the Reddit login didn't work (${e.message.replace(/\.$/, '')}) — trying again in ${secs}s…`);
+      await pause(job, secs * 1000);
+      note(job, '');
+      if (stopRequested(job)) throw cancelError();
+    }
   }
 }
 
@@ -261,13 +321,23 @@ const writeGap = (delayMs) => (Math.max(delayMs, MIN_WRITE_GAP) + Math.random() 
 
 // One Reddit API call with retries for network problems, "slow down" answers and server errors.
 // Paths may end in .json (as the shared backup code writes them); the OAuth API doesn't need it.
+// A short, plain description of an answer Reddit wasn't expected to give (never the raw page).
+function httpProblem(status, text) {
+  if (status >= 500) return `Reddit is having problems right now (HTTP ${status}). Try again in a few minutes.`;
+  let detail = '';
+  try { const d = JSON.parse(text); detail = String(d.message || d.reason || d.explanation || '').slice(0, 100); } catch {}
+  return `Reddit answered HTTP ${status}${detail ? ` (${detail})` : ''}.`;
+}
+
 async function reddit(s, method, pathname, params = {}, job = null) {
   pathname = pathname.replace(/\.json$/, '');
   for (let attempt = 0; ; attempt++) {
-    if (job && job.cancel) throw cancelError();
-    await ensureToken(s);
+    if (stopRequested(job)) throw cancelError();
+    await ensureToken(s, job);
     await waitForTurn(job);
-    if (job && job.cancel) throw cancelError();
+    if (stopRequested(job)) throw cancelError();
+    // After Stop, the final check with Reddit gets one more try, but doesn't wait for long.
+    const stopping = !!(job && job.cancel);
 
     const url = new URL(OAUTH + pathname);
     let body;
@@ -291,9 +361,9 @@ async function reddit(s, method, pathname, params = {}, job = null) {
       });
       text = await res.text();
     } catch (e) {
-      if (job && job.cancel) throw cancelError();
+      if (stopRequested(job)) throw cancelError();
       const msg = e.name === 'TimeoutError' ? 'the request timed out' : (e.cause && e.cause.code) || e.message;
-      if (attempt < (job ? 6 : 1)) {
+      if (attempt < (stopping ? 1 : job ? 6 : 1)) {
         const secs = Math.min(2 ** (attempt + 1), 60);
         note(job, `Connection problem (${msg}) — trying again in ${secs}s…`);
         await pause(job, secs * 1000);
@@ -306,7 +376,7 @@ async function reddit(s, method, pathname, params = {}, job = null) {
     readRate(res.headers);
     if (res.status === 401 && attempt < 1) { s.auth.expiresAt = 0; continue; } // token expired: refresh it
     if (res.status === 429) {
-      if (attempt >= 8) throw new Error('Reddit keeps asking us to slow down. Wait a few minutes, then try again with a longer pause between requests.');
+      if (attempt >= (stopping ? 2 : 8)) throw new Error('Reddit keeps asking us to slow down. Wait a few minutes, then try again with a longer pause between requests.');
       const ra = parseFloat(res.headers.get('retry-after'));
       const reset = parseFloat(res.headers.get('x-ratelimit-reset'));
       const wait = !Number.isNaN(ra) ? Math.max(ra * 1000, 2000) : !Number.isNaN(reset) && reset > 0 ? Math.max(reset * 1000 + 500, 2000) : Math.min(5000 * 2 ** attempt, 120000);
@@ -315,7 +385,7 @@ async function reddit(s, method, pathname, params = {}, job = null) {
       note(job, `Reddit asked us to slow down — waiting ${Math.ceil(wait / 1000)}s…`);
       continue;
     }
-    if (res.status >= 500 && attempt < 5) {
+    if (res.status >= 500 && attempt < (stopping ? 1 : 5)) {
       const secs = 2 ** (attempt + 1);
       note(job, `Reddit had a hiccup (HTTP ${res.status}) — trying again in ${secs}s…`);
       await pause(job, secs * 1000);
@@ -329,7 +399,7 @@ async function reddit(s, method, pathname, params = {}, job = null) {
         ? 'Reddit refused this change (HTTP 403).'
         : 'Reddit refused access (HTTP 403). It may be private, quarantined or removed.'), { refused: true });
     }
-    if (!res.ok) throw new Error(`Reddit answered HTTP ${res.status}${text ? ': ' + text.replace(/\s+/g, ' ').slice(0, 120) : ''}`);
+    if (!res.ok) throw new Error(httpProblem(res.status, text));
     if (rate.slow > 1) rate.slow = Math.max(1, rate.slow * 0.9);
     if (!text) return {};
     try {
@@ -342,39 +412,46 @@ async function reddit(s, method, pathname, params = {}, job = null) {
   }
 }
 
-// Downloads one image/video for a backup: gives up on files over 200 MB and on links that lead
-// to web pages, retries once after a network or server error, times out only if it stalls.
+// Downloads one image/video for a backup. Gives up on files over 200 MB, and on links that lead
+// to web pages or are gone (marked gone: the file doesn't exist any more). Network problems and
+// server errors get two more tries. Times out only if the download stalls; Stop breaks it off.
 async function fetchMedia(url, job) {
-  const giveUp = (msg) => Object.assign(new Error(msg), { keep: true });
+  const giveUp = (msg, gone = true) => Object.assign(new Error(msg), { keep: true, gone });
   for (let attempt = 0; ; attempt++) {
+    if (job && job.cancel) throw cancelError();
     const ctrl = new AbortController();
     let timer = null;
-    const stillAlive = () => { clearTimeout(timer); timer = setTimeout(() => ctrl.abort(), 60000); };
+    let stalled = false;
+    const stillAlive = () => { clearTimeout(timer); timer = setTimeout(() => { stalled = true; ctrl.abort(); }, 60000); };
     stillAlive();
+    if (job) job.aborts.add(ctrl);
     try {
       const res = await fetch(url, { headers: { 'User-Agent': USER_AGENT }, redirect: 'follow', signal: ctrl.signal });
-      if (!res.ok) throw (res.status >= 500 ? new Error(`HTTP ${res.status}`) : giveUp(`HTTP ${res.status}`));
+      if (!res.ok) throw (res.status >= 500 || res.status === 429 ? new Error(`HTTP ${res.status}`) : giveUp(`HTTP ${res.status}`));
       const len = Number(res.headers.get('content-length'));
-      if (len > MAX_MEDIA_FILE) throw giveUp(`too large (${BackupKit.fmtBytes(len)})`);
+      if (len > MAX_MEDIA_FILE) throw giveUp(`too large (${BackupKit.fmtBytes(len)})`, false);
       const type = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
       if (/^text\/html/.test(type)) throw giveUp('the link points to a web page, not a file');
       if (/^https:\/\/i\.imgur\.com\/removed\.png/.test(res.url)) throw giveUp('it was removed from Imgur');
       const chunks = [];
       let size = 0;
       for await (const chunk of res.body) {
+        if (job && job.cancel) { ctrl.abort(); throw cancelError(); }
         size += chunk.length;
-        if (size > MAX_MEDIA_FILE) { ctrl.abort(); throw giveUp(`too large (over ${BackupKit.fmtBytes(MAX_MEDIA_FILE)})`); }
+        if (size > MAX_MEDIA_FILE) { ctrl.abort(); throw giveUp(`too large (over ${BackupKit.fmtBytes(MAX_MEDIA_FILE)})`, false); }
         chunks.push(chunk);
         stillAlive();
       }
       const all = Buffer.concat(chunks, size);
       return { buf: new Uint8Array(all.buffer, all.byteOffset, all.byteLength), type };
     } catch (e) {
-      const err = e.name === 'AbortError' ? new Error('the download stalled') : e;
-      if (err.keep || attempt >= 1 || (job && job.cancel)) throw err;
-      await sleep(1500);
+      if (e.cancelled || (job && job.cancel)) throw cancelError();
+      const err = e.keep ? e : stalled ? new Error('the download stalled') : new Error((e.cause && e.cause.code) || e.message || 'download failed');
+      if (err.keep || attempt >= 2) throw err;
+      await pause(job, attempt === 0 ? 2000 : 6000);
     } finally {
       clearTimeout(timer);
+      if (job) job.aborts.delete(ctrl);
     }
   }
 }
@@ -456,11 +533,13 @@ async function backupInJob(s, job, arr, label, opts, extraThreads = []) {
   ].filter(Boolean).join(', ');
   logJob(job, `Saved ${FORMAT_NAMES[res.format]} backup: backups/${name} — ${res.itemCount} items${extras ? ', ' + extras : ''}.`);
   for (const w of res.warnings) logJob(job, 'Note: ' + w);
-  return name;
+  res.savedAs = name;
+  return res;
 }
 
 // The automatic backup before edits/deletes. If the full backup can't be made, a basic one
 // (from the scanned data, no network needed) is saved instead. If even that fails, nothing is changed.
+// The result's lostMedia lists the items whose own images/videos were wanted but aren't in it.
 async function safetyBackup(s, job, arr, action, opts) {
   try {
     return await backupInJob(s, job, arr, action, opts);
@@ -468,7 +547,11 @@ async function safetyBackup(s, job, arr, action, opts) {
     if (e.cancelled || job.cancel) throw cancelError();
     if (e.auth || (!opts.media && !opts.context && !opts.threads)) throw e;
     logJob(job, `The full backup didn't work (${e.message}). Saving a basic backup from the scanned data instead…`);
-    return backupInJob(s, job, arr, action, { format: opts.format, media: false, contextMedia: false, context: false, threads: false });
+    const res = await backupInJob(s, job, arr, action, { format: opts.format, media: false, contextMedia: false, context: false, threads: false });
+    res.lostMedia = opts.media && (opts.format === 'html' || opts.format === 'zip')
+      ? arr.filter((it) => BackupKit.downloadable(it.raw).length).map((it) => ({ id: it.id, reason: 'the full backup didn\'t work' }))
+      : [];
+    return res;
   }
 }
 
@@ -485,30 +568,31 @@ function listBackups(user) {
 }
 
 async function threadIdFrom(input, job) {
-  const str = String(input || '').trim();
-  let m = str.match(/\/comments\/([a-z0-9]{2,12})/i) || str.match(/redd\.it\/([a-z0-9]{2,12})/i) || str.match(/^t3_([a-z0-9]{2,12})$/i);
-  if (m) return m[1].toLowerCase();
-  // Share links (reddit.com/r/<sub>/s/<code>) redirect to the real post. If they don't, the
-  // page they lead to names the post in its canonical address.
-  m = str.match(/reddit\.com(\/r\/[A-Za-z0-9_]+\/s\/[A-Za-z0-9]+)/i);
-  if (!m) return null;
+  const link = BackupKit.parseThreadLink(input);
+  if (!link) return null;
+  if (link.id) return link.id;
+  const mediaLink = () => new Error('That\'s the address of a picture or video, not of a post. Open the post itself and copy the address from the address bar instead.');
+  if (!link.resolve) throw mediaLink();
+  // A share link (reddit.com/r/<sub>/s/<code>) or video link (v.redd.it/<id>) redirects to its
+  // post. If it doesn't, the page it leads to may name the post in its canonical address.
   await waitForTurn(job);
   let res;
   let body = '';
   try {
-    res = await fetch(WWW + m[1], { redirect: 'follow', headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(30000) });
+    res = await fetch(link.resolve.replace(/^https:\/\/www\.reddit\.com/, WWW), { redirect: 'follow', headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(30000) });
     if (/\/comments\/[a-z0-9]{2,12}/i.test(res.url)) { if (res.body) res.body.cancel().catch(() => {}); }
     else body = (await res.text()).slice(0, 2000000);
   } catch (e) {
     if (job && job.cancel) throw cancelError();
     const why = e.name === 'TimeoutError' ? 'it took too long' : (e.cause && e.cause.code) || e.message;
-    throw new Error(`Could not open the share link (${why}). Open it in your browser, then paste the address it leads to instead.`);
+    throw new Error(`Could not open that link (${why}). Open it in your browser, then paste the address it leads to instead.`);
   }
   const real = res.url.match(/\/comments\/([a-z0-9]{2,12})/i)
     || body.match(/<link[^>]+rel="canonical"[^>]+href="[^"]*\/comments\/([a-z0-9]{2,12})/i)
     || body.match(/<meta[^>]+property="og:url"[^>]+content="[^"]*\/comments\/([a-z0-9]{2,12})/i);
   if (real) return real[1].toLowerCase();
   if (BLOCK_PAGE.test(body)) throw blockedError();
+  if (link.media) throw mediaLink();
   throw new Error('That share link didn\'t lead to a Reddit post. Open it in your browser, then paste the address it leads to instead.');
 }
 
@@ -519,14 +603,17 @@ async function runScan(s, job, { posts, comments, deep }) {
   if (posts) sources.push(['submitted', 'posts']);
   if (comments) sources.push(['comments', 'comments']);
   // Every Reddit listing stops at about 1000 items, and items you delete leave gaps that are
-  // not filled with older ones. So when the newest-first listing is long, deep scan also walks
-  // other sort orders, which usually surfaces many older items.
+  // not filled with older ones (so even a short newest-first listing can be missing items).
+  // Deep scan therefore also walks other sort orders, which often surfaces older items; for a
+  // small account that's about a dozen quick requests.
   const extraSorts = [['top', 'all'], ['controversial', 'all'], ['hot'],
     ...['year', 'month', 'week', 'day'].flatMap((t) => [['top', t], ['controversial', t]])];
   const WINDOW_DAYS = { day: 1, week: 7, month: 31, year: 366 };
   job.total = sources.length;
   const found = new Map();
   const capped = new Set();
+  const gaps = new Set(); // lists where other sort orders found items the newest-first one didn't have
+  let gapItems = 0;
   s.items = found; // the list fills in while scanning, and keeps what was found if the scan stops
   s.scanInfo = { capped: [], deep, partial: true };
 
@@ -557,26 +644,54 @@ async function runScan(s, job, { posts, comments, deep }) {
     return { listed, oldest };
   };
 
+  // While a list's other sort orders are walked: which list, and how many items were found before.
+  let extraFor = null;
+  let extraFrom = 0;
+  const noteGaps = () => {
+    if (extraFor && found.size > extraFrom && !capped.has(extraFor)) { gaps.add(extraFor); gapItems += found.size - extraFrom; }
+    extraFor = null;
+  };
+
+  let complete = false;
   try {
     for (const [src, label] of sources) {
       if (job.cancel) break;
       const { listed, oldest } = await listing(src, 'new');
       if (listed >= 900) capped.add(label);
-      if (!deep || listed < 500) continue; // a short list: the newest-first listing already had everything
+      if (!deep) continue;
       // "Top of the past week" etc. can only add something if that period reaches further back
       // than the newest-first listing did.
       const reachedDays = oldest === Infinity ? 0 : (Date.now() / 1000 - oldest) / 86400;
       const sorts = extraSorts.filter(([, t]) => !WINDOW_DAYS[t] || WINDOW_DAYS[t] > reachedDays);
       job.total += sorts.length;
+      extraFor = label;
+      extraFrom = found.size;
       for (const [sort, t] of sorts) {
         if (job.cancel) break;
         await listing(src, sort, t);
       }
+      noteGaps();
     }
+    complete = !job.cancel;
   } finally {
-    s.scanInfo = { capped: [...capped], deep, partial: !!job.cancel || job.status === 'error' };
+    noteGaps(); // a list whose other sort orders were cut short by a problem
+    // Once Reddit has been seen leaving items out of a list, that's remembered for this login:
+    // after you delete what the list showed, it looks short or empty, though older items remain.
+    s.limitSeen = [...new Set([...(s.limitSeen || []), ...capped, ...gaps])];
+    s.scanInfo = { capped: [...capped], gaps: [...gaps], limitSeen: s.limitSeen, deep, partial: !complete };
   }
   if (capped.size) logJob(job, `Reddit's 1000-item listing limit was reached for your ${[...capped].join(' and ')} — some older items may not be listed yet.`);
+  if (gaps.size) logJob(job, `Reddit's newest-first list of your ${[...gaps].join(' and ')} left out ${gapItems} older items that deep scan found (Reddit doesn't fill the gaps left by deleted items) — a few more may be missing.`);
+}
+
+// Logging in as another account starts with an empty list.
+function setUser(s, user) {
+  if (!s.user || String(s.user.name).toLowerCase() !== String(user.name).toLowerCase()) {
+    s.items = new Map();
+    s.scanInfo = null;
+    s.limitSeen = [];
+  }
+  s.user = user;
 }
 
 function randomText(len = 24) {
@@ -643,7 +758,7 @@ async function deleteItem(s, job, it) {
 
 const labelOf = (it) => `${it.kind} in r/${it.subreddit} (${it.id})`;
 
-async function runAction(s, job, { action, ids, text, delayMs, keep = [] }) {
+async function runAction(s, job, { action, ids, text, delayMs, keep = [], leave = new Set() }) {
   const processed = [];
   const keepSet = new Set(keep.map((k) => String(k).toLowerCase()));
   let sameFailures = 0;
@@ -658,6 +773,7 @@ async function runAction(s, job, { action, ids, text, delayMs, keep = [] }) {
       try {
         if (!it) { job.skipped++; logJob(job, `Skipped ${id}: it's no longer in the scanned list.`); continue; }
         if (keepSet.has(it.subreddit.toLowerCase())) { job.skipped++; logJob(job, `Skipped ${labelOf(it)}: r/${it.subreddit} is in your "Keep subreddits" list.`); continue; }
+        if (leave.has(id)) { job.skipped++; job.leftForMedia = (job.leftForMedia || 0) + 1; logJob(job, `Skipped ${labelOf(it)}: its images or videos aren't in the backup.`); continue; }
         const wantsEdit = action === 'edit' || action === 'edit_delete';
         const wantsDelete = action === 'delete' || action === 'edit_delete';
         let sent = null;
@@ -677,7 +793,15 @@ async function runAction(s, job, { action, ids, text, delayMs, keep = [] }) {
               logJob(job, `Reddit won't let ${labelOf(it)} be edited (${e.message}) — deleting it without the overwrite.`);
             }
             if (wantsDelete && sent !== null) await pause(job, writeGap(delayMs));
-            if (job.cancel) break;
+            if (job.cancel) {
+              // Stopped between the overwrite and the delete: the overwrite still gets checked.
+              if (sent !== null) {
+                processed.push({ id, it, sent, deleted: false });
+                job.ok++;
+                logJob(job, `Edited ${labelOf(it)} (stopped before deleting it)`);
+              }
+              break;
+            }
           }
         }
         if (wantsDelete) {
@@ -727,13 +851,16 @@ async function verifyChanges(s, job, processed) {
     if (p.deleted) return !!(d.author && d.author !== '[deleted]');
     return p.sent !== null && norm(p.it.kind === 'comment' ? d.body : d.selftext) !== norm(p.sent);
   };
+  // This check also runs after Stop (it's about one request per 100 items), so a change that
+  // silently did nothing is never reported as done.
+  job.verifying = true;
   try {
     job.phase = { text: 'Checking with Reddit that the changes went through', done: 0, total: processed.length };
     await sleep(1500);
     const info = new Map();
     await lookup(processed, info);
     let bad = processed.filter((p) => notDone(p, info.get(p.id)));
-    if (bad.length && !job.cancel) {
+    if (bad.length) {
       // Reddit sometimes takes a few seconds to show a change everywhere: look once more.
       job.phase = { text: 'Checking a few changes again', done: 0, total: bad.length };
       await pause(job, 5000);
@@ -742,7 +869,11 @@ async function verifyChanges(s, job, processed) {
     }
     for (const p of bad) {
       const fresh = normalize(info.get(p.id));
-      if (fresh) s.items.set(fresh.id, fresh);
+      if (fresh) {
+        // Reddit's answer here has no post title for comments: keep the one from before.
+        if (!fresh.title && p.it.title) { fresh.title = p.it.title; fresh.raw.link_title = p.it.title; }
+        s.items.set(fresh.id, fresh);
+      }
       logJob(job, p.deleted
         ? `Still on Reddit after deleting: ${labelOf(p.it)} — it's back in the list so you can try again.`
         : `The edit didn't stick for ${labelOf(p.it)}.`);
@@ -753,9 +884,10 @@ async function verifyChanges(s, job, processed) {
       ? `Checked with Reddit: ${bad.length} of ${processed.length} changes did not go through.`
       : `Checked with Reddit: all ${processed.length} changes went through.`);
   } catch (e) {
-    if (e.cancelled || e.auth) return;
+    if (e.cancelled) return;
     logJob(job, `Couldn't double-check the results with Reddit (${e.message}). You can scan again to see what's left.`);
   } finally {
+    job.verifying = false;
     job.phase = null;
   }
 }
@@ -786,13 +918,14 @@ function startJob(s, type, total, fn) {
 }
 
 // What the page sees of a job. While polling, the page says what it already has
-// (?job=<id>&seq=<log lines seen>&removed=<deleted ids seen>) and only gets what's new,
-// so checking on a long job stays cheap.
+// (?job=<id>&seq=<log lines seen>&hidden=<lines left out>&removed=<deleted ids seen>) and only
+// gets what's new, so checking on a long job stays cheap. After old routine lines were left
+// out of the log, it gets the whole log again.
 function jobView(j, q = null) {
   if (!j) return null;
-  const { cancel, log, removed, ...rest } = j;
+  const { cancel, log, removed, aborts, ...rest } = j;
   const same = !!q && q.get('job') === j.id;
-  const missing = same ? j.logSeq - Number(q.get('seq')) : NaN;
+  const missing = same && Number(q.get('hidden') || 0) === j.logHidden ? j.logSeq - Number(q.get('seq')) : NaN;
   const lines = Number.isInteger(missing) && missing >= 0 && missing <= log.length ? log.slice(log.length - missing) : log;
   const seen = same ? Number(q.get('removed')) : NaN;
   const from = Number.isInteger(seen) && seen >= 0 && seen <= removed.length ? seen : 0;
@@ -848,7 +981,7 @@ async function handleApi(req, res, s, url) {
       s.auth = { mode: 'password', username, password: otp ? `${password}:${otp}` : password };
       try {
         await ensureToken(s);
-        s.user = await reddit(s, 'GET', '/api/v1/me');
+        setUser(s, await reddit(s, 'GET', '/api/v1/me'));
       } catch (e) {
         s.auth = null;
         throw e;
@@ -857,7 +990,8 @@ async function handleApi(req, res, s, url) {
     }
 
     case 'POST /api/logout':
-      if (s.job) s.job.cancel = true;
+      stopJob(s.job);
+      s.auth = null; // a job still finishing can't use the login any more
       sessions.delete(s.id);
       return send(res, 200, { ok: true }, { 'Set-Cookie': 'rc_sid=; Max-Age=0; Path=/' });
 
@@ -910,9 +1044,12 @@ async function handleApi(req, res, s, url) {
       if (!targets.length) throw new Error('Those items aren\'t in the scanned list any more. Scan again, then pick them.');
       const job = startJob(s, action, ids.length, async (j) => {
         // Safety net: a backup of everything about to be changed is written first.
-        await safetyBackup(s, j, targets, action, cleanOpts(opts));
+        const res = await safetyBackup(s, j, targets, action, cleanOpts(opts));
         if (j.cancel) return;
-        await runAction(s, j, { action, ids, text: String(text || ''), delayMs: delay, keep: Array.isArray(keep) ? keep : [] });
+        // Items whose own images or videos couldn't be saved in it are left alone this time.
+        const lost = res.lostMedia || [];
+        if (lost.length) logJob(j, `Images or videos of ${lost.length === 1 ? '1 item' : `${lost.length} items`} couldn't be saved in the backup (${lost[0].reason}), so ${lost.length === 1 ? 'it is' : 'they are'} left alone. Try again later, or untick "Images & videos" to change ${lost.length === 1 ? 'it' : 'them'} without saving the files.`);
+        await runAction(s, j, { action, ids, text: String(text || ''), delayMs: delay, keep: Array.isArray(keep) ? keep : [], leave: new Set(lost.map((x) => x.id)) });
       });
       return send(res, 200, { job: jobView(job) });
     }
@@ -921,7 +1058,7 @@ async function handleApi(req, res, s, url) {
       return send(res, 200, { job: jobView(s.job, url.searchParams) });
 
     case 'POST /api/job/cancel':
-      if (s.job && s.job.status === 'running' && !s.job.cancel) { s.job.cancel = true; logJob(s.job, 'Stopping after the current step…'); }
+      stopJob(s.job);
       return send(res, 200, { ok: true });
 
     default:
@@ -949,7 +1086,7 @@ async function handleAuth(req, res, s, url) {
     try {
       s.auth = { mode: 'oauth' };
       applyToken(s, await tokenRequest({ grant_type: 'authorization_code', code: url.searchParams.get('code'), redirect_uri: REDIRECT_URI }));
-      s.user = await reddit(s, 'GET', '/api/v1/me');
+      setUser(s, await reddit(s, 'GET', '/api/v1/me'));
     } catch (e) {
       s.auth = null;
       return back(e.message);

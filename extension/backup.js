@@ -19,18 +19,54 @@
 
   const REDDIT = 'https://www.reddit.com';
   const FORMATS = ['html', 'zip', 'csv', 'json'];
-  const MAX_THREAD_CALLS = 25;                   // extra requests per thread ("load more" / "continue this thread")
+  const MAX_THREAD_CALLS = 60;                   // extra requests per thread ("load more" / "continue this thread")
+  const MAX_LINKED_THREAD_CALLS = 300;           // ...for a thread saved by its link, the one thing that backup is for
+  const MAX_TRIES = 3;                           // times Reddit may hand a comment back unanswered before giving up on it
+  // A comment missing from a "load more" answer is asked for again in batches of these sizes, the
+  // last time on its own (see fetchThread).
+  const RECHECK_BATCHES = [100, 20, 5, 1];
+  const ROOM = 50;                               // an answer this small (found + missing) without "load more" in it had room to spare
   const MAX_FILE_BYTES = 200 * 1024 * 1024;      // skip any single image/video larger than this
   const MAX_TOTAL_MEDIA = 1024 * 1024 * 1024;    // stop downloading media after 1 GB in one backup
   const MAX_PAGE_MEDIA = 150 * 1024 * 1024;      // a single web page holds at most this much; above it we save a .zip
   const MAX_ZIP_ENTRIES = 65000;                 // classic ZIP limit is 65535 entries
   const MEDIA_CONCURRENCY = 4;                   // media servers are not Reddit's API, so we can fetch in parallel
+  // Images and videos are only downloaded from Reddit, Imgur and Giphy. Anything hosted elsewhere is
+  // kept as a link (or saved from Reddit's own copy, when it has one), so a backup never fetches
+  // files from servers nobody vetted.
+  const MEDIA_HOST = /(^|\.)(reddit\.com|redd\.it|redditmedia\.com|imgur\.com|giphy\.com)$/i;
 
   // ------------------------------------------------------------------ small helpers
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const uniq = (a) => [...new Set(a.filter(Boolean))];
   const cancelled = () => Object.assign(new Error('Cancelled'), { cancelled: true });
+  // Is Reddit id a (base 36, e.g. "kx3ab1") newer than b?
+  const newer = (a, b) => a.length > b.length || (a.length === b.length && a > b);
+
+  // Which post a link pasted into "Save thread by link" points to: { id } for a post (normal,
+  // old.reddit, short redd.it and gallery links, or t3_<id>); { resolve: url } for a share link or a
+  // v.redd.it video link, which lead to their post (only Reddit knows which); { media: true } for the
+  // address of a picture or video file (a video link has both); or null.
+  function parseThreadLink(input) {
+    const s = String(input || '').trim();
+    const end = '(?:[/?#.]|$)';
+    // .../comments/<id>, on Reddit or on the many sites that show Reddit threads under the same
+    // path. A subreddit or user that is itself called "comments" (/r/comments/comments/<id>) is
+    // skipped over, so the id is still the part after the second "comments".
+    const m = s.match(new RegExp(`(?:^|/)(?:(?:r|u|user)/[^/?#\\s]+/)?comments/([a-z0-9]{2,12})${end}`, 'i'))
+      || s.match(new RegExp(`(?:^|//)(?:www\\.)?redd\\.it/([a-z0-9]{2,12})${end}`, 'i'))
+      || s.match(new RegExp(`reddit\\.com/gallery/([a-z0-9]{2,12})${end}`, 'i'))
+      || s.match(/^t3_([a-z0-9]{2,12})$/i);
+    if (m) return { id: m[1].toLowerCase() };
+    const share = s.match(/reddit\.com(\/r\/[A-Za-z0-9_]+\/s\/[A-Za-z0-9]+)/i);
+    if (share) return { resolve: REDDIT + share[1] };
+    const video = s.match(/(?:^|\/\/)v\.redd\.it\/([a-z0-9]+)\/?(?:[?#]|$)/i);
+    if (video) return { resolve: 'https://v.redd.it/' + video[1], media: true };
+    // i.redd.it, v.redd.it files, preview.redd.it ... and Reddit's picture viewer (reddit.com/media?url=...)
+    if (/(?:^|\/\/)(?!www\.)[a-z0-9.-]+\.redd\.it\//i.test(s) || /reddit\.com\/media\?/i.test(s)) return { media: true };
+    return null;
+  }
 
   // Only http(s) links are ever written into the backup pages (no javascript:, data:, file: ...).
   function safeUrl(u) {
@@ -41,9 +77,19 @@
     } catch { return ''; }
   }
 
+  // An address media may be downloaded from (always over https).
+  function mediaSource(u) {
+    try {
+      const x = new URL(u);
+      if ((x.protocol !== 'https:' && x.protocol !== 'http:') || !MEDIA_HOST.test(x.hostname)) return '';
+      x.protocol = 'https:';
+      return x.href;
+    } catch { return ''; }
+  }
+
   const fmtDate = (t) => (t ? new Date(t * 1000).toLocaleString() : '');
   const isoDate = (t) => (t ? new Date(t * 1000).toISOString() : '');
-  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const plural = (n, w, many) => `${n} ${n === 1 ? w : many || w + 's'}`;
 
   function fileStamp(d) {
     const p = (n) => String(n).padStart(2, '0');
@@ -196,6 +242,18 @@
       num_comments: d.num_comments,
       created_utc: d.created_utc,
       over_18: !!d.over_18,
+      crosspost: crosspostOf(d),
+    };
+  }
+
+  // The post a crosspost shares (its own url only points to that post).
+  function crosspostOf(d) {
+    const x = d && Array.isArray(d.crosspost_parent_list) && d.crosspost_parent_list[0];
+    if (!x || typeof x !== 'object') return null;
+    return {
+      id: x.name || '', title: x.title || '', author: x.author || '', subreddit: x.subreddit || '',
+      selftext: x.selftext || '', is_self: !!x.is_self, url: x.url_overridden_by_dest || x.url || '',
+      permalink: x.permalink ? REDDIT + x.permalink : '',
     };
   }
 
@@ -210,58 +268,153 @@
     return out;
   }
 
-  async function fetchThread(reddit, postId, isCancelled) {
+  // maxCalls: extra requests allowed for this thread. onProgress(n) is told how many comments
+  // have been collected so far.
+  async function fetchThread(reddit, postId, isCancelled, { maxCalls = MAX_THREAD_CALLS, onProgress = null } = {}) {
     const id36 = postId.replace(/^t3_/, '');
     const data = await reddit('GET', `/comments/${id36}.json`, { limit: 500, sort: 'old', raw_json: 1 });
     const post = data && data[0] && data[0].data && data[0].data.children && data[0].data.children[0] && data[0].data.children[0].data;
     if (!post) throw new Error('Reddit returned an unexpected page for this thread');
     const comments = new Map();
-    // Comment ids behind "load more comments", grouped by depth: in one request Reddit only
-    // expands the shallowest of the ids asked for, so different depths are asked for separately.
-    const more = new Map();   // depth -> [id36]
-    const cont = [];          // parent comment ids behind "continue this thread"
-    const asked = new Set();
-    const walk = (children) => {
+    const have = (k) => comments.has('t1_' + k);
+    // Comment ids behind "load more comments", grouped by depth, so that one request only asks
+    // for comments at the same depth. A "continue this thread" answer counts depth from its own
+    // first comment, so the ids found in it are kept in groups of their own.
+    const more = new Map();     // group -> { key, depth, ids: [id36] }
+    const queued = new Set();   // ids waiting in a group
+    // Reddit answers "load more" with about 100 comments at most, replies included. Top-level
+    // comments it didn't get to come back in a new "load more"; deeper ones are just left out. A
+    // deleted comment takes a place among the 100 too, but isn't in the answer. So a comment
+    // missing from an answer was deleted, or there was no room left for it: it's asked for again,
+    // in ever smaller batches and finally on its own (RECHECK_BATCHES), and only counts as deleted
+    // once an answer that clearly had room for it still leaves it out.
+    const again = new Map();    // group|round -> { key, depth, round, ids: [id36] }
+    const waiting = new Set();  // ids waiting in `again`
+    const gone = new Set();     // ids left out of an answer that had room for them: deleted or removed
+    const crowded = new Map();  // id36 -> times it seemed crowded out of an answer (see below)
+    const tries = new Map();    // id36 -> answers that handed it back in a "load more" without any of what was asked
+    const given = new Set();    // ids given up on after MAX_TRIES such answers
+    const cont = [];            // parent comment ids behind "continue this thread"
+    const contSeen = new Set();
+    const walk = (children, scope = '') => {
       for (const c of children || []) {
         if (!c || !c.data) continue;
         if (c.kind === 't1') {
           if (!comments.has(c.data.name)) comments.set(c.data.name, slimComment(c.data));
-          if (c.data.replies && c.data.replies.data) walk(c.data.replies.data.children);
+          if (c.data.replies && c.data.replies.data) walk(c.data.replies.data.children, scope);
         } else if (c.kind === 'more') {
-          const kids = (c.data.children || []).filter((k) => !comments.has('t1_' + k) && !asked.has(k));
-          if (kids.length) {
+          const ids = c.data.children || [];
+          if (ids.length) {
             const depth = Number.isFinite(c.data.depth) ? c.data.depth : -1;
-            if (!more.has(depth)) more.set(depth, []);
-            more.get(depth).push(...kids);
-          } else if (c.data.id === '_' && c.data.parent_id && c.data.parent_id.startsWith('t1_') && !cont.includes(c.data.parent_id)) {
+            const key = scope + depth;
+            for (const k of ids) {
+              if (have(k) || queued.has(k) || waiting.has(k)) continue;
+              if ((tries.get(k) || 0) >= MAX_TRIES) { given.add(k); continue; }
+              gone.delete(k); // listed again: ask once more
+              if (!more.has(key)) more.set(key, { key, depth, ids: [] });
+              more.get(key).ids.push(k);
+              queued.add(k);
+            }
+          } else if (c.data.id === '_' && c.data.parent_id && c.data.parent_id.startsWith('t1_') && !contSeen.has(c.data.parent_id)) {
+            contSeen.add(c.data.parent_id);
             cont.push(c.data.parent_id);
           }
         }
       }
     };
-    const pending = () => cont.length > 0 || [...more.values()].some((ids) => ids.length > 0);
+    const pending = () => cont.length > 0 || queued.size > 0 || waiting.size > 0;
+    // What to ask for next: the shallowest comments first, whether new or asked for once before;
+    // then "continue this thread"; the smaller batches last, so that each round's batches fill up.
+    const nextBatch = () => {
+      let best = null;
+      for (const g of more.values()) if (g.ids.length && (!best || g.depth < best.depth)) best = g;
+      for (const g of again.values()) if (g.round === 0 && g.ids.length && (!best || g.depth < best.depth)) best = g;
+      if (best || cont.length) return best;
+      for (const g of again.values()) if (g.ids.length && (!best || g.round < best.round || (g.round === best.round && g.depth < best.depth))) best = g;
+      return best;
+    };
     walk(data[1] && data[1].data && data[1].data.children);
     let calls = 0;
-    while (pending() && calls < MAX_THREAD_CALLS) {
-      if (isCancelled()) throw cancelled();
-      const depth = [...more.keys()].filter((d) => more.get(d).length).sort((a, b) => a - b)[0];
-      if (depth !== undefined) {
-        const batch = more.get(depth).splice(0, 100).filter((k) => !comments.has('t1_' + k) && !asked.has(k));
-        if (!batch.length) continue;
-        batch.forEach((k) => asked.add(k));
-        calls++;
-        const r = await reddit('GET', '/api/morechildren.json', {
-          api_type: 'json', link_id: postId, children: batch.join(','), sort: 'old', limit_children: false, raw_json: 1,
-        });
-        walk((r && r.json && r.json.data && r.json.data.things) || []);
-      } else {
-        calls++;
-        const pid = cont.shift().replace(/^t1_/, '');
-        const r = await reddit('GET', `/comments/${id36}/_/${pid}.json`, { limit: 500, sort: 'old', raw_json: 1 });
-        walk(r && r[1] && r[1].data && r[1].data.children);
+    let problem = null;         // why the rest couldn't be fetched, if a request failed
+    // Stop and login problems end the whole backup; anything else only ends this thread early.
+    const ask = async (method, path, params) => {
+      try {
+        return await reddit(method, path, params);
+      } catch (e) {
+        if (e.cancelled || e.auth) throw e;
+        problem = (e && e.message) || 'Reddit stopped answering';
+        return null;
       }
+    };
+    while (pending() && calls < maxCalls) {
+      if (isCancelled()) throw cancelled();
+      const from = nextBatch();
+      if (from) {
+        const rc = from.round === undefined ? null : from; // asked for before?
+        // Oldest first, so that one batch holds comments of about the same age: Reddit fills an
+        // answer oldest first, and replies to an old comment then crowd out fewer of the others.
+        from.ids.sort((a, b) => (newer(a, b) ? 1 : newer(b, a) ? -1 : 0));
+        const batch = from.ids.splice(0, rc ? RECHECK_BATCHES[rc.round] : 100);
+        batch.forEach((k) => (rc ? waiting : queued).delete(k));
+        const asked = batch.filter((k) => !have(k));
+        if (!asked.length) continue;
+        calls++;
+        const r = await ask('GET', '/api/morechildren.json', {
+          api_type: 'json', link_id: postId, children: asked.join(','), sort: 'old', limit_children: false, raw_json: 1,
+        });
+        if (problem) break;
+        const things = (r && r.json && r.json.data && r.json.data.things) || [];
+        const got = new Set();
+        const stubbed = new Set();
+        let full = false;       // a "load more" in the answer: Reddit ran out of room
+        for (const t of things) {
+          if (t && t.kind === 't1' && t.data) got.add(t.data.id);
+          else if (t && t.kind === 'more' && t.data && (t.data.children || []).length) { full = true; t.data.children.forEach((k) => stubbed.add(k)); }
+        }
+        // Handed back in a new "load more" by an answer with none of what was asked: that counts
+        // against them (walk gives up on them after MAX_TRIES). Otherwise it's just Reddit
+        // handing out a long list in parts.
+        if (!asked.some((k) => got.has(k))) asked.forEach((k) => { if (stubbed.has(k)) tries.set(k, (tries.get(k) || 0) + 1); });
+        walk(things);
+        const missing = asked.filter((k) => !got.has(k) && !stubbed.has(k) && !have(k));
+        if (missing.length) {
+          // Reddit numbers comments in the order they're written and fills an answer oldest first
+          // (sort=old). So a comment older than one in the answer had its turn: it's missing
+          // because it was deleted. One newer than all of them may just not have fitted.
+          let newest = '';
+          for (const k of got) if (newer(k, newest)) newest = k;
+          // Deleted for sure: missing when asked for on its own, or from an answer that had room
+          // to spare and in which it had its turn (deleted replies can use up the room, too), or
+          // that had nothing at all in it.
+          const roomy = !full && got.size + missing.length <= ROOM;
+          const sure = (k) => (rc && RECHECK_BATCHES[rc.round] === 1) || (roomy && (!got.size || !newer(k, newest)));
+          for (const k of missing) {
+            if (sure(k)) { gone.add(k); continue; }
+            // One that may not have fitted is asked for again in a full batch (a few times at
+            // most); others, more likely deleted, in ever smaller ones.
+            const pushedOut = (!rc || rc.round === 0) && newest && newer(k, newest) && (crowded.get(k) || 0) < MAX_TRIES;
+            if (pushedOut) crowded.set(k, (crowded.get(k) || 0) + 1);
+            const round = pushedOut ? 0 : rc ? rc.round + 1 : 1;
+            if (round >= RECHECK_BATCHES.length) { given.add(k); continue; }
+            const ak = from.key + '|' + round;
+            if (!again.has(ak)) again.set(ak, { key: from.key, depth: from.depth, round, ids: [] });
+            again.get(ak).ids.push(k);
+            waiting.add(k);
+          }
+        }
+      } else {
+        if (!cont.length) break;
+        calls++;
+        const pid = cont.shift();
+        const r = await ask('GET', `/comments/${id36}/_/${pid.replace(/^t1_/, '')}.json`, { limit: 500, sort: 'old', raw_json: 1 });
+        if (problem) { cont.unshift(pid); break; }
+        walk(r && r[1] && r[1].data && r[1].data.children, `${pid}:`);
+      }
+      if (onProgress) onProgress(comments.size);
     }
-    return { post, comments: [...comments.values()], incomplete: pending() };
+    const missing = (k) => !have(k);
+    const incomplete = !!problem || cont.length > 0 || [...queued].some(missing) || [...waiting].some(missing) || [...given].some(missing);
+    return { post, comments: [...comments.values()], incomplete, problem };
   }
 
   // ------------------------------------------------------------------ media
@@ -371,36 +524,91 @@
     return out;
   }
 
+  // The images/videos of a post or comment that may be downloaded, each with `from`: the addresses
+  // to try, only on Reddit, Imgur and Giphy. (An image on another site is often also kept by Reddit
+  // as a preview copy; that copy is used then.)
+  function downloadable(d) {
+    return mediaUrls(d)
+      .map((m) => ({ ...m, from: uniq([m.url, ...(m.alt || [])].map(mediaSource)) }))
+      .filter((m) => m.from.length > 0);
+  }
+
+  // The only types (and file name endings) a saved file can get. A server's Content-Type header is
+  // never copied into the backup as it is: it could otherwise smuggle markup into the page.
   const EXT = {
-    'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif',
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif',
     'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/aac': 'aac',
   };
+  const TYPE_OF_EXT = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif',
+    mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4a: 'audio/mp4', mp3: 'audio/mpeg', aac: 'audio/aac' };
 
-  function extFor(type, url) {
-    if (EXT[type]) return EXT[type];
+  // What a file really is, from its first bytes ('' if unknown).
+  function sniffType(b) {
+    if (!b || b.length < 12) return '';
+    const is = (at, s) => { for (let k = 0; k < s.length; k++) if (b[at + k] !== s.charCodeAt(k)) return false; return true; };
+    if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+    if (b[0] === 0x89 && is(1, 'PNG')) return 'image/png';
+    if (is(0, 'GIF8')) return 'image/gif';
+    if (is(0, 'RIFF') && is(8, 'WEBP')) return 'image/webp';
+    if (is(4, 'ftyp')) {
+      const brand = String.fromCharCode(b[8], b[9], b[10], b[11]);
+      if (/^avi[fs]$/.test(brand)) return 'image/avif';
+      if (/^M4[AB] $/.test(brand)) return 'audio/mp4';
+      return brand === 'qt  ' ? 'video/quicktime' : 'video/mp4';
+    }
+    if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'video/webm';
+    if (b[0] === 0xff && (b[1] & 0xf6) === 0xf0) return 'audio/aac';
+    if (is(0, 'ID3') || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
+    return '';
+  }
+
+  // A safe type for a downloaded file: what its bytes say, else the server's type or the address's
+  // file name ending if either is a known media type, else a type no browser would run.
+  function safeType(serverType, url, buf) {
+    const sniffed = sniffType(buf);
+    if (sniffed) return sniffed;
+    const t = String(serverType || '').toLowerCase() === 'image/jpg' ? 'image/jpeg' : String(serverType || '').toLowerCase();
+    if (EXT[t]) return t;
     try {
-      const m = new URL(url).pathname.match(/\.([a-z0-9]{2,5})$/i);
-      if (m) return m[1].toLowerCase();
+      const m = new URL(url).pathname.match(/\.([a-z0-9]{2,4})$/i);
+      if (m && TYPE_OF_EXT[m[1].toLowerCase()]) return TYPE_OF_EXT[m[1].toLowerCase()];
     } catch {}
-    return 'bin';
+    return 'application/octet-stream';
   }
 
   // ------------------------------------------------------------------ Reddit markdown → safe HTML (a readable subset)
+
+  // Everything is escaped and only http(s) links are kept. Every saved post and comment of yours also
+  // keeps its text exactly as written (srcHtml), so nothing is lost if something renders oddly.
+
+  const isBlank = (l) => /^\s*$/.test(l);
+  const LIST_RE = /^(\s*)([*+-]|(\d{1,9})[.)])\s+/;
+  const isHr = (l) => /^ {0,3}([-*_])([ \t]*\1){2,}[ \t]*$/.test(l);
+  const isQuote = (l) => /^\s*>(?!!)/.test(l);
+  const isHeading = (l) => /^ {0,3}#{1,6}(\s|$)/.test(l);
+
+  // The opening line of a fenced code block ("```" or "~~~"). A backtick fence can't have backticks
+  // after it, so "```npm install``` fixed it" is ordinary text with code in it.
+  function fenceOf(line) {
+    const f = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/);
+    return f && !(f[2][0] === '`' && f[3].includes('`')) ? { indent: f[1].length, ch: f[2][0], len: f[2].length } : null;
+  }
 
   function md(src) {
     if (!src) return '';
     const lines = String(src).replace(/\r\n?/g, '\n').split('\n');
     const out = [];
-    const isBlank = (l) => /^\s*$/.test(l);
-    const listRe = /^\s*([*+-]|\d+[.)])\s+/;
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
       if (isBlank(line)) { i++; continue; }
-      if (/^\s*(```|~~~)/.test(line)) {
+      const fence = fenceOf(line);
+      if (fence) {
+        const close = new RegExp(`^ {0,3}${fence.ch === '`' ? '`' : '~'}{${fence.len},}\\s*$`);
+        const strip = new RegExp(`^ {0,${fence.indent}}`);
         const buf = [];
         i++;
-        while (i < lines.length && !/^\s*(```|~~~)/.test(lines[i])) buf.push(lines[i++]);
+        while (i < lines.length && !close.test(lines[i])) buf.push(lines[i++].replace(strip, ''));
         i++;
         out.push(`<pre><code>${esc(buf.join('\n'))}</code></pre>`);
         continue;
@@ -411,42 +619,86 @@
         out.push(`<pre><code>${esc(buf.join('\n').replace(/\n+$/, ''))}</code></pre>`);
         continue;
       }
-      if (/^\s*>(?!!)/.test(line)) {
+      if (isQuote(line)) {
         const buf = [];
-        while (i < lines.length && /^\s*>(?!!)/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ''));
+        while (i < lines.length && isQuote(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ''));
         out.push(`<blockquote>${md(buf.join('\n'))}</blockquote>`);
         continue;
       }
-      if (listRe.test(line)) {
-        const ordered = /^\s*\d/.test(line);
-        const buf = [];
-        while (i < lines.length && listRe.test(lines[i])) buf.push(lines[i++].replace(listRe, ''));
+      if (isHr(line)) { out.push('<hr>'); i++; continue; }
+      const h = line.match(/^ {0,3}#{1,6}\s+(.*?)(\s+#+)?\s*$/);
+      if (h) { out.push(`<p><strong>${inline(h[1])}</strong></p>`); i++; continue; }
+      const lm = line.match(LIST_RE);
+      if (lm) {
+        const ordered = lm[3] !== undefined;
+        const entries = [];
+        while (i < lines.length) {
+          const l = lines[i];
+          const m = l.match(LIST_RE);
+          if (m && (m[3] !== undefined) === ordered && !isHr(l)) { entries.push([l.slice(m[0].length)]); i++; continue; }
+          // Lines that carry on the current item (indented, or plain text right below it).
+          if (!m && !isBlank(l) && !fenceOf(l) && !isQuote(l) && !isHeading(l) && !isHr(l)) { entries[entries.length - 1].push(l.trim()); i++; continue; }
+          break;
+        }
+        // A numbered list starts at the number that was typed ("2014. What a year" stays 2014).
+        const start = ordered ? Number(lm[3]) : 1;
         const tag = ordered ? 'ol' : 'ul';
-        out.push(`<${tag}>${buf.map((b) => `<li>${inline(b)}</li>`).join('')}</${tag}>`);
+        out.push(`<${tag}${start !== 1 ? ` start="${start}"` : ''}>${entries.map((b) => `<li>${b.map(inline).join('<br>')}</li>`).join('')}</${tag}>`);
         continue;
       }
-      const h = line.match(/^\s*#{1,6}\s+(.*)$/);
-      if (h) { out.push(`<p><strong>${inline(h[1])}</strong></p>`); i++; continue; }
-      if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push('<hr>'); i++; continue; }
       const buf = [line];
       i++;
-      while (i < lines.length && !isBlank(lines[i]) && !/^\s*(```|~~~|>(?!!)|#{1,6}\s)/.test(lines[i]) && !listRe.test(lines[i])) buf.push(lines[i++]);
+      while (i < lines.length && !isBlank(lines[i]) && !fenceOf(lines[i]) && !isQuote(lines[i]) && !isHeading(lines[i]) && !isHr(lines[i])) {
+        const m = lines[i].match(LIST_RE);
+        if (m && (m[3] === undefined || Number(m[3]) === 1)) break; // only these lists can start right below text
+        buf.push(lines[i++]);
+      }
       out.push(`<p>${buf.map(inline).join('<br>')}</p>`);
     }
     return out.join('');
   }
 
-  const LINK_RE = /\[([^\]\n]+)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)|(https?:\/\/[^\s<>()[\]]*[^\s<>()[\].,;:!?'"*_~])|(^|[\s(])(\/?(?:r|u)\/[A-Za-z0-9_-]{2,21})/g;
+  // The text exactly as it was written, below the rendered version (when it has any markdown in it).
+  function srcHtml(text) {
+    return text && /[*_`~>#[\]()|^\\&<]|^\s*([-+]|\d+[.)])\s|\n/.test(text)
+      ? `<details class="src"><summary>Original text</summary><pre>${esc(text)}</pre></details>` : '';
+  }
+
+  // [text](address), where the address may contain balanced parentheses; bare web addresses (which
+  // may too, like Wikipedia's "Mercury_(planet)"); and r/name, u/name.
+  const LINK_RE = /\[([^\]\n]+)\]\(\s*(?:<([^>\n]*)>|((?:[^()\s]|\((?:[^()\s]|\([^()\s]*\))*\))+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)|(https?:\/\/(?:[^\s<>()[\]]|\([^\s<>()[\]]*\))*(?:[^\s<>()[\].,;:!?'"*_~]|\([^\s<>()[\]]*\)))|(^|[\s(])(\/?(?:r|u)\/[A-Za-z0-9_-]{2,21})/g;
+
+  const NAMED_ENTITIES = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", hellip: '…', mdash: '—', ndash: '–', zwj: '‍', zwnj: '‌' };
+  // &nbsp;, &#x200B; (which Reddit's editor adds for empty lines) and the like, as characters.
+  function decodeEntities(s) {
+    return String(s).replace(/&(#[xX][0-9a-fA-F]{1,6}|#\d{1,7}|[a-zA-Z]{2,8});/g, (m, e) => {
+      if (e[0] === '#') {
+        const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+        return n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : m;
+      }
+      return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, e) ? NAMED_ENTITIES[e] : m;
+    });
+  }
 
   function emphasis(escaped) {
     return escaped
       .replace(/\*\*(?=\S)([^*]+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/__(?=\S)([^_]+?)__/g, '<strong>$1</strong>')
+      .replace(/(^|[^\w])__(?=\S)([^_]+?)__(?!\w)/g, '$1<strong>$2</strong>')
       .replace(/(^|[^*\w])\*(?=\S)([^*]+?)\*(?!\w)/g, '$1<em>$2</em>')
+      .replace(/(^|[^\w])_(?=\S)([^_]+?)_(?!\w)/g, '$1<em>$2</em>')
       .replace(/~~(?=\S)([^~]+?)~~/g, '<del>$1</del>')
       .replace(/&gt;!(.+?)!&lt;/g, '<span class="spoiler" title="Spoiler">$1</span>')
       .replace(/\^\(([^)]+)\)/g, '<sup>$1</sup>')
       .replace(/\^([^\s^]+)/g, '<sup>$1</sup>');
+  }
+
+  // Plain text: entities decoded, \* and other backslash escapes shown as the character itself
+  // (and never read as markdown), then emphasis.
+  function textHtml(t) {
+    const kept = [];
+    const s = decodeEntities(String(t).replace(/[\u0001\u0002]/g, ''))
+      .replace(/\\([!-/:-@[-`{-~])/g, (m, c) => { kept.push(c); return `\u0001${kept.length - 1}\u0002`; });
+    return emphasis(esc(s)).replace(/\u0001(\d+)\u0002/g, (m, k) => esc(kept[k]));
   }
 
   function linkify(text) {
@@ -455,54 +707,111 @@
     LINK_RE.lastIndex = 0;
     let m;
     while ((m = LINK_RE.exec(text))) {
-      html += emphasis(esc(text.slice(last, m.index)));
+      html += textHtml(text.slice(last, m.index));
       if (m[1] !== undefined) {
-        const u = safeUrl(m[2]);
-        html += u ? `<a href="${esc(u)}" rel="noopener noreferrer">${emphasis(esc(m[1]))}</a>` : esc(m[0]);
-      } else if (m[3] !== undefined) {
-        const u = safeUrl(m[3]);
-        html += u ? `<a href="${esc(u)}" rel="noopener noreferrer">${esc(m[3])}</a>` : esc(m[3]);
+        const u = safeUrl(decodeEntities(m[2] !== undefined ? m[2] : m[3]));
+        html += u ? `<a href="${esc(u)}" rel="noopener noreferrer">${textHtml(m[1])}</a>` : textHtml(m[0]);
+      } else if (m[4] !== undefined) {
+        const u = safeUrl(m[4]);
+        html += u ? `<a href="${esc(u)}" rel="noopener noreferrer">${esc(m[4])}</a>` : esc(m[4]);
       } else {
-        const name = m[5].replace(/^\//, '');
-        html += `${esc(m[4])}<a href="${esc(REDDIT + '/' + name)}" rel="noopener noreferrer">${esc(m[5])}</a>`;
+        const name = m[6].replace(/^\//, '');
+        html += `${esc(m[5])}<a href="${esc(REDDIT + '/' + name)}" rel="noopener noreferrer">${esc(m[6])}</a>`;
       }
       last = m.index + m[0].length;
     }
-    return html + emphasis(esc(text.slice(last)));
+    return html + textHtml(text.slice(last));
   }
 
+  // One line: `code` spans (opened and closed by the same number of backticks, so ``a`b`` works)
+  // are kept literally; everything else gets links and emphasis.
   function inline(s) {
-    // `code` spans are kept literally; everything else gets links and emphasis.
-    return String(s).split(/(`[^`]+`)/).map((part) =>
-      /^`[^`]+`$/.test(part) ? `<code>${esc(part.slice(1, -1))}</code>` : linkify(part)).join('');
+    const str = String(s);
+    let html = '';
+    let last = 0;
+    let i = 0;
+    while (i < str.length) {
+      if (str[i] !== '`') { i++; continue; }
+      let n = 1;
+      while (str[i + n] === '`') n++;
+      let close = -1;
+      for (let j = i + n; j < str.length;) {
+        if (str[j] !== '`') { j++; continue; }
+        let k = 1;
+        while (str[j + k] === '`') k++;
+        if (k === n) { close = j; break; }
+        j += k;
+      }
+      if (close < 0) { i += n; continue; }
+      let code = str.slice(i + n, close);
+      if (/^ [\s\S]* $/.test(code) && /[^ ]/.test(code)) code = code.slice(1, -1);
+      html += linkify(str.slice(last, i)) + `<code>${esc(code)}</code>`;
+      i = last = close + n;
+    }
+    return html + linkify(str.slice(last));
   }
 
   // ------------------------------------------------------------------ CSV (opens in Excel / Google Sheets / Numbers)
 
-  const CSV_CELL_MAX = 32000; // Excel can't hold more than 32,767 characters in one cell
+  // Spreadsheet apps can't hold more than 32,767 characters in one cell, so longer texts (a Reddit
+  // post can have 40,000) continue in extra "… (continued)" columns at the end of the row.
+  const CSV_CELL_MAX = 32000;
 
   function csvCell(v) {
     if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '';
     let s = v == null ? '' : String(v);
-    if (s.length > CSV_CELL_MAX) s = s.slice(0, CSV_CELL_MAX) + ' … [cut short here: the full text is in the web page and .json backups]';
     // Stop spreadsheet apps from running text that starts like a formula (e.g. "=HYPERLINK(...)").
     if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
     return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   }
 
-  function recordsToCSV(records) {
+  // Cell-sized parts of a text: never split inside an emoji, and never so that a part starts like a
+  // formula (it would get a ' in front, which isn't part of the text).
+  function cellParts(s) {
+    const parts = [];
+    let rest = String(s);
+    while (rest.length > CSV_CELL_MAX) {
+      let cut = CSV_CELL_MAX;
+      for (let k = 0; k < 20 && /[\udc00-\udfff=+\-@\t\r]/.test(rest[cut]); k++) cut--;
+      parts.push(rest.slice(0, cut));
+      rest = rest.slice(cut);
+    }
+    parts.push(rest);
+    return parts;
+  }
+
+  // info.split is set to the number of texts that continue in an extra column.
+  function recordsToCSV(records, info = {}) {
     const cols = ['id', 'type', 'subreddit', 'date', 'score', 'title', 'text', 'link', 'permalink', 'edited', 'archived',
       'post_title', 'post_author', 'post_text', 'replying_to_author', 'replying_to_text', 'media'];
-    const lines = [cols.join(',')];
-    for (const r of records) {
+    const rows = records.map((r) => {
       const c = r.context || {};
-      lines.push([
+      return [
         r.id, r.kind, r.subreddit, isoDate(r.created), r.score, r.title, r.body, r.kind === 'post' && !r.isSelf ? r.url : '',
         r.permalink, r.edited ? 'yes' : '', r.archived ? 'yes' : '',
         c.post ? c.post.title : '', c.post ? c.post.author : '', c.post ? c.post.selftext : '',
         c.parent ? c.parent.author : '', c.parent ? c.parent.body : '',
         (r.media || []).flatMap((m) => [m.file || m.url, m.audio && m.audio.file]).filter(Boolean).join(' '),
-      ].map(csvCell).join(','));
+      ];
+    });
+    const extra = cols.map(() => 0);
+    for (const row of rows) {
+      row.forEach((v, k) => { if (typeof v === 'string' && v.length > CSV_CELL_MAX) extra[k] = Math.max(extra[k], cellParts(v).length - 1); });
+    }
+    const head = cols.slice();
+    cols.forEach((name, k) => { for (let p = 1; p <= extra[k]; p++) head.push(`${name} (continued${extra[k] > 1 ? ' ' + p : ''})`); });
+    info.split = 0;
+    const lines = [head.join(',')];
+    for (const row of rows) {
+      const more = [];
+      const cells = row.map((v, k) => {
+        if (!extra[k]) return v;
+        const parts = typeof v === 'string' ? cellParts(v) : [v];
+        if (parts.length > 1) info.split++;
+        for (let p = 1; p <= extra[k]; p++) more.push(parts[p] || '');
+        return parts[0];
+      });
+      lines.push([...cells, ...more].map(csvCell).join(','));
     }
     return '﻿' + lines.join('\r\n') + '\r\n';
   }
@@ -543,6 +852,9 @@ details.thread>summary{cursor:pointer;padding:12px 0;font-weight:600}details.thr
 .c{border-left:2px solid var(--border);padding:6px 0 2px 12px;margin:6px 0 0 4px}
 .c.me>.cb{background:var(--mine);border-radius:6px;padding:4px 8px}
 .c .who{font-size:12px;color:var(--muted)}.c .who b{color:var(--text)}
+.c .c .c .c .c .c .c .c .c .c{margin-left:0;padding-left:6px}
+details.src{margin-top:6px;font-size:12px;color:var(--muted)}details.src>summary{cursor:pointer;width:max-content}
+details.src pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--code);color:var(--text);padding:8px;border-radius:6px;margin:6px 0 0;font-size:13px}
 .empty{text-align:center;color:var(--muted);padding:40px 0}
 .zipwarn{background:#fff3cd;color:#664d03;border:1px solid #ffe69c;border-radius:10px;padding:12px 14px;margin:14px 0;font-weight:600}
 @media (prefers-color-scheme:dark){.zipwarn{background:#332701;color:#ffda6a;border-color:#664d03}}
@@ -614,9 +926,11 @@ window.addEventListener('hashchange',openHash);openHash();
           : `<img alt="" data-media="${m.id}">`;
       }
       if (m.file && mode === 'zip') {
+        // preload="none": a page with hundreds of videos would otherwise open a player for each
+        // one at once, and Chrome refuses more than about a thousand.
         const src = esc(prefix + m.file);
         return m.kind === 'video'
-          ? `<video controls preload="metadata" src="${src}"${au ? ` data-audio="${esc(au.id)}"` : ''}></video>${au ? `<audio preload="metadata" id="au-${esc(au.id)}" src="${esc(prefix + au.file)}"></audio>` : ''}`
+          ? `<video controls preload="none" src="${src}"${au ? ` data-audio="${esc(au.id)}"` : ''}></video>${au ? `<audio preload="none" id="au-${esc(au.id)}" src="${esc(prefix + au.file)}"></audio>` : ''}`
           : `<a href="${src}"><img loading="lazy" alt="" src="${src}"></a>`;
       }
       const u = safeUrl(m.url);
@@ -629,11 +943,32 @@ window.addEventListener('hashchange',openHash);openHash();
     return `<div class="media">${tags.join('')}</div>`;
   }
 
-  function linkHtml(url) {
+  // The address a link post points to. Left out only when it's the post's own page, or its own
+  // gallery while the gallery's pictures are shown; links to other Reddit posts and comments stay.
+  function linkHtml(url, postId, hideGallery) {
     const u = safeUrl(url);
-    return u && !/^https:\/\/www\.reddit\.com\/(r\/[^/]+\/comments|gallery)\//.test(u)
-      ? `<div><a href="${esc(u)}" rel="noopener noreferrer">${esc(u)}</a></div>` : '';
+    if (!u) return '';
+    const id36 = String(postId || '').replace(/^t3_/, '').replace(/[^a-z0-9]/gi, '');
+    if (id36) {
+      const own = new RegExp(`^https?://([a-z0-9-]+\\.)?reddit\\.com/(r/[^/]+/)?comments/${id36}([/?#]|$)`, 'i');
+      const gallery = new RegExp(`^https?://([a-z0-9-]+\\.)?reddit\\.com/gallery/${id36}([/?#]|$)`, 'i');
+      if (own.test(u) || (hideGallery && gallery.test(u))) return '';
+    }
+    return `<div><a href="${esc(u)}" rel="noopener noreferrer">${esc(u)}</a></div>`;
   }
+
+  // What a crosspost shares: the original post's title, text and link.
+  function crosspostHtml(x) {
+    if (!x) return '';
+    const orig = safeUrl(x.permalink);
+    return `<div class="ctx"><div class="label">Crosspost of a post by u/${esc(x.author)} in r/${esc(x.subreddit)}</div><h3>${esc(x.title)}</h3>` +
+      `${x.selftext ? `<div class="text">${md(x.selftext)}</div>` : ''}${x.is_self ? '' : linkHtml(x.url, x.id, false)}` +
+      `${orig ? `<div class="muted"><a href="${esc(orig)}" rel="noopener noreferrer">the original post</a></div>` : ''}</div>`;
+  }
+
+  // A post's link (or, for a crosspost, what it shares).
+  const postLinkHtml = (p, media) => (p.crosspost ? crosspostHtml(p.crosspost)
+    : p.is_self || p.isSelf ? '' : linkHtml(p.url, p.id, (media || []).length > 0));
 
   function threadHref(id, mode, prefix) {
     return mode === 'page' ? `#th-${id}` : `${prefix}threads/${id}.html`;
@@ -651,14 +986,15 @@ window.addEventListener('hashchange',openHash);openHash();
     let ctx = '';
     if (c.post) {
       ctx += `<div class="ctx"><div class="label">Post by u/${esc(c.post.author)} in r/${esc(c.post.subreddit)}</div>
-<h3>${esc(c.post.title)}</h3>${c.post.selftext ? `<div class="text">${md(c.post.selftext)}</div>` : ''}${c.post.is_self ? '' : linkHtml(c.post.url)}${mediaHtml(c.post.media, mode, '')}</div>`;
+<h3>${esc(c.post.title)}</h3>${c.post.selftext ? `<div class="text">${md(c.post.selftext)}</div>` : ''}${postLinkHtml(c.post, c.post.media)}${mediaHtml(c.post.media, mode, '')}</div>`;
     } else if (r.kind === 'comment' && r.title) {
       ctx += `<div class="ctx"><div class="label">Post</div><h3>${esc(r.title)}</h3></div>`;
     }
     if (c.parent) {
       ctx += `<div class="ctx"><div class="label">Replying to u/${esc(c.parent.author)}</div><div class="text">${md(c.parent.body)}</div>${mediaHtml(c.parent.media, mode, '')}</div>`;
     }
-    const mine = `<div class="mine"><div class="label">You wrote</div>${r.kind === 'post' ? `<h3>${esc(r.title)}</h3>` : ''}${r.body ? `<div class="text">${md(r.body)}</div>` : ''}${r.kind === 'post' && !r.isSelf ? linkHtml(r.url) : ''}${mediaHtml(r.media, mode, '')}</div>`;
+    const mine = `<div class="mine"><div class="label">You wrote</div>${r.kind === 'post' ? `<h3>${esc(r.title)}</h3>` : ''}` +
+      `${r.body ? `<div class="text">${md(r.body)}</div>${srcHtml(r.body)}` : ''}${r.kind === 'post' ? postLinkHtml(r, r.media) : ''}${mediaHtml(r.media, mode, '')}</div>`;
     return `<article class="card item" id="it-${esc(r.id)}" data-kind="${r.kind}" data-sub="${esc(String(r.subreddit || '').toLowerCase())}" data-t="${Number(r.created) || 0}" data-score="${Number(r.score) || 0}">
 <div class="meta">${meta}</div>${ctx}${mine}</article>`;
   }
@@ -672,20 +1008,24 @@ window.addEventListener('hashchange',openHash);openHash();
       kids.get(parent).push(c);
     }
     for (const list of kids.values()) list.sort((a, b) => (a.created_utc || 0) - (b.created_utc || 0));
-    const render = (parentId, depth) => (kids.get(parentId) || []).map((c) => {
+    const byId = new Map(th.comments.map((c) => [c.id, c]));
+    const shown = new Set();
+    const one = (c, children, replyTo) => {
       const links = c.links && c.links.length
         ? `<div class="media">${c.links.map((u) => `<a href="${esc(u)}" rel="noopener noreferrer">image/video</a>`).join(' ')}</div>` : '';
-      const children = depth < 40 ? render(c.id, depth + 1) : '';
-      return `<div class="c${user && c.author === user ? ' me' : ''}"><div class="cb"><div class="who"><b>u/${esc(c.author)}</b>${c.is_submitter ? '<span class="badge">OP</span>' : ''} · ${plural(c.score, 'point')} · ${esc(fmtDate(c.created_utc))}</div><div class="text">${md(c.body)}</div>${links}</div>${children}</div>`;
+      return `<div class="c${user && c.author === user ? ' me' : ''}"><div class="cb"><div class="who"><b>u/${esc(c.author)}</b>${c.is_submitter ? '<span class="badge">OP</span>' : ''}` +
+        `${replyTo ? ` · replying to u/${esc(replyTo)}` : ''} · ${plural(c.score, 'point')} · ${esc(fmtDate(c.created_utc))}</div><div class="text">${md(c.body)}</div>${links}</div>${children}</div>`;
+    };
+    const render = (parentId, depth) => (kids.get(parentId) || []).map((c) => {
+      shown.add(c.id);
+      return one(c, depth < 40 ? render(c.id, depth + 1) : '');
     }).join('');
-    // Comments nested deeper than 40 levels are shown flat at the end rather than lost.
     let html = render(th.id, 0);
-    if (th.comments.length > 300) {
-      const shown = new Set();
-      const mark = (pid, depth) => (kids.get(pid) || []).forEach((c) => { shown.add(c.id); if (depth < 40) mark(c.id, depth + 1); });
-      mark(th.id, 0);
-      const rest = th.comments.filter((c) => !shown.has(c.id));
-      if (rest.length) html += rest.map((c) => `<div class="c"><div class="cb"><div class="who"><b>u/${esc(c.author)}</b> · ${esc(fmtDate(c.created_utc))}</div><div class="text">${md(c.body)}</div></div></div>`).join('');
+    // Replies nested deeper than 40 levels are listed below, in order, rather than left out.
+    const rest = th.comments.filter((c) => !shown.has(c.id)).sort((a, b) => (a.created_utc || 0) - (b.created_utc || 0));
+    if (rest.length) {
+      html += `<p class="muted">${plural(rest.length, 'more reply', 'more replies')} nested too deep to indent:</p>` +
+        rest.map((c) => one(c, '', (byId.get(c.parent_id) || {}).author)).join('');
     }
     return html;
   }
@@ -694,8 +1034,8 @@ window.addEventListener('hashchange',openHash);openHash();
     const p = th.post;
     return `<article class="card">
 <div class="meta"><b>r/${esc(p.subreddit)}</b> · posted by u/${esc(p.author)} · ${esc(fmtDate(p.created_utc))} · ${plural(p.score, 'point')} · ${plural(p.num_comments || 0, 'comment')}${p.permalink ? ` · <a href="${esc(safeUrl(p.permalink))}" rel="noopener noreferrer">open on Reddit</a>` : ''}</div>
-<h3>${esc(p.title)}</h3>${p.selftext ? `<div class="text">${md(p.selftext)}</div>` : ''}${p.is_self ? '' : linkHtml(p.url)}${mediaHtml(th.media, mode, prefix)}</article>
-<p class="muted">${plural(th.comments.length, 'comment')} saved${th.incomplete ? ' (very large thread: some deep or collapsed comments were not saved)' : ''}.${user ? ` Comments by u/${esc(user)} are highlighted.` : ''}</p>
+<h3>${esc(p.title)}</h3>${p.selftext ? `<div class="text">${md(p.selftext)}</div>` : ''}${postLinkHtml(p, th.media)}${mediaHtml(th.media, mode, prefix)}</article>
+<p class="muted">${plural(th.comments.length, 'comment')} saved${th.problem ? ' (Reddit stopped answering partway, so some comments were not saved)' : th.incomplete ? ' (very large thread: some deep or collapsed comments were not saved)' : ''}.${user ? ` Comments by u/${esc(user)} are highlighted.` : ''}</p>
 ${commentTreeHtml(th, user)}`;
   }
 
@@ -763,8 +1103,11 @@ ${commentTreeHtml(th, user)}`;
    *   opts          { format: 'html'|'zip'|'csv'|'json', media, context, threads }
    *   extraThreads  extra post ids (t3_...) to save as whole threads
    *   deps          { reddit(method, path, params), fetchMedia(url) -> { buf: Uint8Array, type }, user, isCancelled?(), now? }
+   *                 (a fetchMedia error with gone: true means the file doesn't exist any more)
    *   progress      (text, done, total) => void
-   * Returns { filename, blob, format, warnings, itemCount, mediaCount, mediaBytes, threadCount }.
+   * Returns { filename, blob, format, warnings, itemCount, mediaCount, mediaBytes, threadCount, lostMedia }.
+   * lostMedia lists the items ({ id, reason }) whose own images/videos exist but couldn't be saved
+   * (for example a network problem, or the backup's size limit), so they can be left alone.
    */
   async function buildBackup({ items = [], label = 'backup', opts = {}, extraThreads = [], deps, progress = () => {} }) {
     const now = deps.now || new Date();
@@ -793,14 +1136,20 @@ ${commentTreeHtml(th, user)}`;
       ...(wantThreads && opts.threads ? items.map((i) => (i.kind === 'post' ? i.id : i.raw && i.raw.link_id)) : []),
       ...extraThreads,
     ]);
+    const linked = new Set(extraThreads);
     for (let i = 0; i < threadIds.length; i++) {
       if (isCancelled()) throw cancelled();
       progress('Saving whole threads', i, threadIds.length);
       try {
-        const th = await fetchThread(deps.reddit, threadIds[i], isCancelled);
+        const th = await fetchThread(deps.reddit, threadIds[i], isCancelled, {
+          maxCalls: linked.has(threadIds[i]) ? MAX_LINKED_THREAD_CALLS : MAX_THREAD_CALLS,
+          // A big thread takes a while: show that it's moving.
+          onProgress: (n) => progress(`Saving whole threads (${n} comments in this one so far)`, i, threadIds.length),
+        });
         threads.set(threadIds[i], th);
         if (!posts.has(threadIds[i])) posts.set(threadIds[i], th.post);
-        if (th.incomplete) warnings.push(`The thread "${th.post.title}" is very large; some deep or collapsed comments were not saved.`);
+        if (th.problem) warnings.push(`Only part of the thread "${th.post.title}" could be saved (${plural(th.comments.length, 'comment')}): ${th.problem}`);
+        else if (th.incomplete) warnings.push(`The thread "${th.post.title}" is very large; some deep or collapsed comments were not saved.`);
       } catch (e) {
         if (e.cancelled || e.auth) throw e;
         // Saving just one thread by link: if it can't be loaded there is nothing to save.
@@ -811,12 +1160,13 @@ ${commentTreeHtml(th, user)}`;
     if (threadIds.length) progress('Saving whole threads', threadIds.length, threadIds.length);
 
     // ---- media: your own posts/comments, plus (if asked) the posts/comments they reply to
-    const media = new Map(); // url -> { id, url, kind, type, buf, bytes, file, error, audio }
+    const media = new Map(); // url -> { id, url, kind, type, buf, bytes, file, error, gone, audio }
+    const lostMedia = [];
     let mediaTotal = 0;
     if (wantMedia) {
       let seq = 0;
       const wanted = [];
-      const want = (d, owner) => mediaUrls(d).forEach((m) => {
+      const want = (d, owner) => downloadable(d).forEach((m) => {
         if (media.has(m.url)) return;
         media.set(m.url, { url: m.url, kind: m.kind, id: String(++seq) });
         wanted.push({ ...m, owner });
@@ -831,19 +1181,22 @@ ${commentTreeHtml(th, user)}`;
       let stopped = false;
       let silent = 0;
       const counters = {};
-      // Tries each copy in turn; returns the first that downloads.
+      // Tries each copy in turn and returns the first that downloads. If none does, the error says
+      // whether the file is gone for good (gone) or might still download another time.
       const firstWorking = async (urls) => {
-        let err = null;
+        const errs = [];
         for (const u of urls) {
           if (isCancelled()) throw cancelled();
           try {
             return { ...(await deps.fetchMedia(u)), from: u };
           } catch (e) {
             if (e.cancelled) throw e;
-            err = err || e;
+            errs.push(e);
           }
         }
-        throw err || new Error('download failed');
+        if (!errs.length) throw Object.assign(new Error('no copy of it could be found'), { gone: true });
+        const e = errs.find((x) => !x.gone) || errs[0];
+        throw Object.assign(new Error(e.message || 'download failed'), { gone: errs.every((x) => x.gone) });
       };
       // The file addresses a video's playlist lists (nothing if it can't be read).
       const fromPlaylist = async (url) => {
@@ -869,30 +1222,31 @@ ${commentTreeHtml(th, user)}`;
           const entry = media.get(w.url);
           if (stopped) { entry.error = 'skipped, backup too large'; done++; continue; }
           try {
-            let videoUrls = [w.url, ...(w.alt || [])];
-            let soundUrls = w.audio;
+            const only = (list) => (list || []).map(mediaSource).filter(Boolean);
+            let videoUrls = w.from;
+            let soundUrls = w.audio ? only(w.audio) : null;
             if (w.dash) {
               const pl = await fromPlaylist(w.dash);
               // A guessed file name goes after the playlist's own files; a known one stays first.
-              videoUrls = uniq(w.guessed ? [...pl.video, ...videoUrls] : [...videoUrls, ...pl.video]);
-              if (soundUrls) soundUrls = uniq([...pl.audio, ...soundUrls]);
+              videoUrls = uniq(w.guessed ? [...only(pl.video), ...videoUrls] : [...videoUrls, ...only(pl.video)]);
+              if (soundUrls) soundUrls = uniq([...only(pl.audio), ...soundUrls]);
             }
-            const { buf, type, from } = await firstWorking(videoUrls);
-            fits(buf.length);
-            const ext = extFor(type, from);
+            const got = await firstWorking(videoUrls);
+            fits(got.buf.length);
+            const type = safeType(got.type, got.from, got.buf);
             const n = counters[w.owner] = (counters[w.owner] || 0) + 1;
             Object.assign(entry, {
-              buf, bytes: buf.length, from,
-              type: /^(image|video)\//.test(type) ? type : ext === 'mp4' ? 'video/mp4' : `image/${ext === 'jpg' ? 'jpeg' : ext}`,
-              kind: /^video\//.test(type) || ['mp4', 'webm', 'mov'].includes(ext) ? 'video' : 'image',
-              file: `media/${w.owner}_${n}.${ext}`,
+              buf: got.buf, bytes: got.buf.length, from: got.from, type,
+              kind: /^video\//.test(type) ? 'video' : /^image\//.test(type) ? 'image' : w.kind,
+              file: `media/${w.owner}_${n}.${EXT[type] || 'bin'}`,
             });
-            if (soundUrls && entry.kind === 'video') {
+            if (soundUrls && soundUrls.length && entry.kind === 'video') {
               try {
                 const a = await firstWorking(soundUrls);
                 fits(a.buf.length);
-                const aext = /^(audio|video)\/mp4$/.test(a.type) || !EXT[a.type] ? 'm4a' : EXT[a.type];
-                entry.audio = { id: String(++seq), buf: a.buf, bytes: a.buf.length, type: aext === 'm4a' ? 'audio/mp4' : a.type, file: `media/${w.owner}_${n}_sound.${aext}` };
+                let at = safeType(a.type, a.from, a.buf);
+                if (at === 'video/mp4' || !EXT[at]) at = 'audio/mp4';
+                entry.audio = { id: String(++seq), buf: a.buf, bytes: a.buf.length, type: at, file: `media/${w.owner}_${n}_sound.${EXT[at]}` };
               } catch (e) {
                 if (e.cancelled) throw e;
                 silent++;
@@ -901,6 +1255,7 @@ ${commentTreeHtml(th, user)}`;
           } catch (e) {
             if (e.cancelled) throw e;
             entry.error = e.message || 'download failed';
+            entry.gone = !!e.gone;
           }
           done++;
           progress('Downloading images and videos', done, wanted.length);
@@ -911,6 +1266,11 @@ ${commentTreeHtml(th, user)}`;
       if (failed.length) warnings.push(`${failed.length === 1 ? '1 image or video' : `${failed.length} images or videos`} could not be saved (kept as links): ${failed.slice(0, 5).map((m) => `${m.url} (${m.error})`).join('; ')}${failed.length > 5 ? '; …' : ''}`);
       if (stopped) warnings.push(`This backup reached the ${fmtBytes(MAX_TOTAL_MEDIA)} limit for images and videos, so some were skipped. Back up fewer items at a time to get them all.`);
       if (silent) warnings.push(`${silent === 1 ? '1 video was' : `${silent} videos were`} saved without sound (Reddit didn't have a sound track for ${silent === 1 ? 'it' : 'them'}).`);
+      // Your own posts and comments whose pictures/videos still exist but aren't in this backup.
+      for (const it of items) {
+        const missed = downloadable(it.raw).map((m) => media.get(m.url)).filter((e) => e && e.error && !e.gone);
+        if (missed.length) lostMedia.push({ id: it.id, reason: missed[0].error });
+      }
       if (format === 'html' && mediaTotal > MAX_PAGE_MEDIA) {
         format = 'zip';
         warnings.push(`The images and videos (${fmtBytes(mediaTotal)}) are too big for one web page, so this backup was saved as a .zip instead. Unzip it and open index.html.`);
@@ -930,6 +1290,8 @@ ${commentTreeHtml(th, user)}`;
     const records = items.map((it) => {
       const { raw, ...rest } = it;
       const rec = { ...rest, media: mediaFor(raw) };
+      const xpost = crosspostOf(raw);
+      if (xpost) rec.crosspost = xpost;
       if (it.kind === 'comment') {
         const p = posts.get(raw && raw.link_id);
         const par = raw && raw.parent_id && raw.parent_id.startsWith('t1_') ? parents.get(raw.parent_id) : null;
@@ -945,6 +1307,7 @@ ${commentTreeHtml(th, user)}`;
     });
     const threadList = [...threads.entries()].map(([id, th]) => ({
       id, post: slimPost(th.post), media: mediaFor(th.post), comments: th.comments, incomplete: th.incomplete,
+      ...(th.problem ? { problem: th.problem } : {}),
     }));
     const meta = {
       exportedAt: now.toISOString(),
@@ -966,7 +1329,11 @@ ${commentTreeHtml(th, user)}`;
     let filename;
     if (format === 'csv') {
       filename = `${base}.csv`;
-      blob = new Blob([recordsToCSV(viewRecords)], { type: 'text/csv;charset=utf-8' });
+      const info = {};
+      blob = new Blob([recordsToCSV(viewRecords, info)], { type: 'text/csv;charset=utf-8' });
+      if (info.split) {
+        warnings.push(`${info.split === 1 ? '1 text was' : `${info.split} texts were`} too long for one spreadsheet cell, so ${info.split === 1 ? 'it continues' : 'they continue'} in a "(continued)" column at the end of the row.`);
+      }
     } else if (format === 'json') {
       filename = `${base}.json`;
       blob = new Blob(jsonParts(model), { type: 'application/json' });
@@ -996,7 +1363,10 @@ ${commentTreeHtml(th, user)}`;
       const parts = [pageStart(`Reddit backup — u/${meta.user}`), ...indexHtml({ ...model, records: viewRecords }, 'page')];
       const embed = async (id, buf, type) => {
         if (isCancelled()) throw cancelled();
-        parts.push(`\n<script type="text/x-media" id="m-${id}">`, await toDataUrl(buf, type), '</script>');
+        const url = await toDataUrl(buf, EXT[type] ? type : 'application/octet-stream');
+        // Only ever "data:<known type>;base64,<letters>" goes into the page.
+        if (!/^data:[a-z]+\/[a-z0-9.+-]+;base64,$/.test(url.slice(0, url.indexOf(',') + 1))) throw new Error('a downloaded file could not be added to the web page');
+        parts.push(`\n<script type="text/x-media" id="m-${id}">`, url, '</script>');
       };
       for (const m of media.values()) {
         if (m.buf) { await embed(m.id, m.buf, m.type); m.buf = null; }
@@ -1012,8 +1382,9 @@ ${commentTreeHtml(th, user)}`;
       threadCount: threadList.length,
       mediaCount: [...media.values()].filter((m) => m.file && !m.error).length,
       mediaBytes: mediaTotal,
+      lostMedia,
     };
   }
 
-  return { FORMATS, buildBackup, mediaUrls, parseDashManifest, md, safeUrl, esc, recordsToCSV, Zip, crc32, fmtBytes };
+  return { FORMATS, buildBackup, mediaUrls, downloadable, parseDashManifest, parseThreadLink, md, safeUrl, esc, recordsToCSV, Zip, crc32, fmtBytes, safeType };
 });

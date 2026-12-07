@@ -89,6 +89,11 @@ async function main() {
     const ids = await page.$$eval('#rows tr[data-id]', (trs) => trs.map((t) => t.dataset.id));
     for (const id of ids.filter(fn)) await page.click(`#rows tr[data-id="${id}"] td.cb`);
   };
+  const rowText = async (id) => {
+    await page.selectOption('#pageSize', '0'); // the table is redrawn on the next frame
+    const row = await page.waitForSelector(`#rows tr[data-id="${id}"]`, { timeout: 10000 }).catch(() => null);
+    return row ? (await row.textContent()).replace(/\s+/g, ' ').trim() : '(row not shown)';
+  };
 
   // ---------------------------------------------------------------- 1. logged out, then in
   fake = createFakeReddit({ loggedIn: false });
@@ -100,10 +105,12 @@ async function main() {
   check((await page.textContent('#username')) === 'u/tester', 'Retry picks up the Reddit login');
 
   // ---------------------------------------------------------------- 1b. Reddit's "blocked by network security" page
+  // Reddit shows this page to anyone who isn't logged in, and to networks it distrusts: the log-in
+  // screen covers both.
   fake = createFakeReddit({ blocked: true });
   await open();
-  check(await page.isVisible('#loginView') && /blocked this request as suspicious.*VPN/.test(await alertText()),
-    `Reddit's network-security block gets its own explanation, not "log in" (${await alertText()})`);
+  check(await page.isVisible('#loginView') && /VPN/.test(await page.textContent('#loginView')) && !/suspicious/.test(await alertText()),
+    `Reddit's "blocked by network security" page leads to the log-in screen, which also mentions VPNs (${await alertText() || 'no alert'})`);
   fake = createFakeReddit();
   await page.click('#retryBtn');
   await page.waitForSelector('#appView:not(.hidden)');
@@ -111,7 +118,8 @@ async function main() {
   // ---------------------------------------------------------------- 2. small scan skips deep sorts
   await scan(true);
   check(/9 total/.test(await page.textContent('#counts')), `scan finds all 9 items (${await page.textContent('#counts')})`);
-  check(fake.count(/sort=top/) === 0, 'deep scan skips extra sort orders when the account has fewer than 1000 items');
+  check(fake.count(/sort=top/) >= 1 && !(await page.isVisible('#capNote')),
+    'deep scan also checks other sort orders for a small account (deleted items leave gaps in Reddit\'s lists), and has nothing to warn about');
 
   // ---------------------------------------------------------------- 3. default web-page backup
   await page.check('#bkThreads');
@@ -207,6 +215,15 @@ async function main() {
   await waitAlert(/Backup saved|Stopped/);
   const [threadFile2] = await files();
   check(threadFile2 && /thread-txt/.test(threadFile2), `a share link that doesn't redirect is followed through the page it leads to (${await alertText()})`);
+  await page.fill('#threadUrl', 'https://v.redd.it/vidpost');
+  await act('#threadBtn');
+  await waitAlert(/Backup saved|Stopped/);
+  const [threadFile3] = await files();
+  check(threadFile3 && /thread-vid/.test(threadFile3), `a link to a video saves the thread of its post (${await alertText()})`);
+  await page.fill('#threadUrl', 'https://i.redd.it/6dc1n2kv8xbc1.jpeg');
+  await act('#threadBtn');
+  await waitAlert(/Backup saved|Stopped/);
+  check(/address of a picture or video, not of a post/.test(await alertText()) && !(await files()).length, `a link to a picture file is explained, not looked up as a post (${await alertText()})`);
 
   // ---------------------------------------------------------------- 5b. a thread that can't be loaded is not reported as saved
   await page.fill('#threadUrl', 'https://www.reddit.com/r/secret/comments/priv/private_post/');
@@ -232,6 +249,8 @@ async function main() {
   const log = await page.textContent('#jobLog');
   check(/1 of 4 changes did not go through/.test(log), 'verification catches a delete that silently failed');
   check(/1 total/.test(await page.textContent('#counts')) || /6 total/.test(await page.textContent('#counts')), `the failed item is back in the list (${await page.textContent('#counts')})`);
+  const row6 = await rowText('t1_m2');
+  check(/on: Funny video/.test(row6), `the item put back keeps the title of its post (${row6})`);
   check(!(await page.isVisible('#statusBar')), 'status bar hides when the job ends');
 
   // ---------------------------------------------------------------- 7. edit: archived skipped, Reddit's edit limit waited out, edit verified
@@ -314,17 +333,46 @@ async function main() {
   check(/Scan complete: 9 items/.test(await alertText()), `scan survives "slow down" and server errors (${await alertText()})`);
 
   // ---------------------------------------------------------------- 9. logged out in the middle of deleting
-  fake = createFakeReddit({ logoutAfterPosts: 2 });
+  // Reddit answers a change made without a login with HTTP 200 and "USER_REQUIRED" (9), or with a
+  // 403 (9b). Either way the job stops, only the changes that really happened count, and the
+  // items that weren't deleted stay in the list.
+  const listedIds = async () => {
+    await page.selectOption('#pageSize', '0');
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    return page.$$eval('#rows tr[data-id]', (trs) => trs.map((t) => t.dataset.id));
+  };
+  for (const [name, opts] of [['9', {}], ['9b', { loggedOutPost403: true }]]) {
+    fake = createFakeReddit({ logoutAfterPosts: 2, ...opts });
+    await open();
+    await scan(false);
+    await selectWhere((id) => id.startsWith('t1_'));
+    const chosen = (await listedIds()).filter((id) => id.startsWith('t1_'));
+    await page.fill('#delay', '0');
+    await act('[data-action=delete]');
+    await confirm('DELETE');
+    await waitAlert(/^(Done|Stopped)/);
+    await files();
+    const deleted = chosen.filter((id) => fake.state.things.get(id).author === '[deleted]');
+    const listed = await listedIds();
+    const kept = chosen.filter((id) => !deleted.includes(id));
+    const alert9 = await alertText();
+    check(/not logged in/.test(alert9) && /\b2 item\(s\) were changed/.test(alert9) && deleted.length === 2 && kept.length > 0 && kept.every((id) => listed.includes(id)) && !deleted.some((id) => listed.includes(id)),
+      `(${name}) stops cleanly when Reddit logs you out mid-job: only real deletes count, the rest stay listed (${deleted.length} deleted, ${kept.filter((id) => listed.includes(id)).length} of ${kept.length} others listed; alert: ${alert9}; requests: ${fake.state.requests.filter((r) => /POST|\/api\/me/.test(r)).join(' | ')})`);
+  }
+  // 9c. logged out in the middle of editing: the login message, not "the last 5 items all failed"
+  fake = createFakeReddit({ logoutAfterPosts: 1 });
   await open();
   await scan(false);
   await selectWhere((id) => id.startsWith('t1_'));
   await page.fill('#delay', '0');
-  await act('[data-action=delete]');
-  await confirm('DELETE');
+  await page.fill('#editText', 'gone');
+  await act('[data-action=edit]');
+  await confirm('EDIT');
   await waitAlert(/^(Done|Stopped)/);
   await files();
-  const deleted = [...fake.state.things.values()].filter((d) => d.author === '[deleted]').length;
-  check(/not logged in/.test(await alertText()) && deleted === 2, `stops cleanly when Reddit logs you out mid-job (${deleted} deleted, alert: ${await alertText()}; requests: ${fake.state.requests.filter((r) => /POST|\/api\/me/.test(r)).join(' | ')})`);
+  const alert9c = await alertText();
+  check(/not logged in/.test(alert9c) && /\b1 item\(s\) were changed/.test(alert9c) && !/FAILED[\s\S]*FAILED/.test(await page.textContent('#jobLog')),
+    `stops with the login message when Reddit logs you out in the middle of editing (${alert9c})`);
 
   // ---------------------------------------------------------------- 10. backup can't be saved -> nothing deleted
   fake = createFakeReddit();
@@ -339,7 +387,8 @@ async function main() {
   check(fake.count(/\/api\/del/) === 0 && /Nothing was changed/.test(await alertText()), `nothing is deleted when the backup file can't be saved (${await alertText()})`);
 
   // ---------------------------------------------------------------- 11. Stop button
-  fake = createFakeReddit();
+  // (the posts, which are deleted first, only pretend to be deleted: the check afterwards must notice)
+  fake = createFakeReddit({ silentFail: ['t3_img', 't3_gal', 't3_self', 't3_link'] });
   await open();
   await scan(false);
   await selectWhere((id) => id.startsWith('t1_') || id.startsWith('t3_'));
@@ -353,6 +402,31 @@ async function main() {
   await files();
   const n11 = fake.count(/\/api\/del/);
   check(/^Stopped/.test(await alertText()) && n11 >= 1 && n11 < 9, `Stop ends the job early (${n11} of 9 deleted)`);
+  await page.waitForTimeout(1200);
+  const gone11 = [...fake.state.things.values()].filter((d) => d._owner === 'tester' && d.author === '[deleted]').length;
+  const shown11 = Number(((await page.textContent('#counts')).match(/(\d+) total/) || [])[1]);
+  check(/Checked with Reddit: \d+ of \d+ changes did not go through/.test(await page.textContent('#jobLog')) && shown11 === 9 - gone11,
+    `after Stop, the changes are still checked with Reddit: a delete that silently did nothing is reported and stays in the list (${shown11} shown, ${gone11} really deleted)`);
+
+  // ---------------------------------------------------------------- 11b. some of your images couldn't be saved: ask before changing those items
+  fake = createFakeReddit({ mediaErrors: { '/ga.png': 503 } }); // one gallery image can't be downloaded right now
+  await open();
+  await scan(false);
+  await page.check('input[name=bkFormat][value=html]');
+  await page.check('#bkMedia');
+  await selectWhere((id) => id === 't3_gal' || id === 't3_link');
+  await page.fill('#delay', '500');
+  await act('[data-action=delete]');
+  await confirm('DELETE');
+  await page.waitForSelector('#lostDlg[open]', { timeout: 90000 });
+  check(/1 of the items you picked has images or videos that couldn't be saved in the backup \(HTTP 503\)/.test(await page.textContent('#lBody')),
+    `before deleting, the app asks about the item whose images couldn't be saved (${await page.textContent('#lBody')})`);
+  await page.click('#lSkip');
+  await waitAlert(/^(Done|Stopped)/);
+  await files();
+  check(fake.state.things.get('t3_gal').author === 'tester' && fake.state.things.get('t3_link').author === '[deleted]'
+    && /Skipped .*t3_gal.*images or videos aren't in the backup/.test(await page.textContent('#jobLog')),
+  `"Leave that one alone" deletes only the other items (${await alertText()})`);
 
   // ---------------------------------------------------------------- 12. deep scan past the 1000 cap, within a strict request allowance
   fake = createFakeReddit({ bulkComments: 1100, rateWindow: { limit: 30, seconds: 8 } });
@@ -363,6 +437,20 @@ async function main() {
   check(total > 1000 && await page.isVisible('#capNote'), `deep scan finds more than the 1000 cap (${total}) and warns about the limit`);
   check(fake.state.got429 === 0, `requests are spread out so Reddit never has to say "slow down" (${fake.state.got429} refused, ${fake.state.requests.length} requests in ${Math.round((Date.now() - t12) / 1000)}s)`);
   check(fake.count(/sort=top&t=(day|week|month|year)/) === 0, 'deep scan skips "top of the past week" etc. when the newest-first list already reaches further back');
+
+  // ---------------------------------------------------------------- 12a. deep scan when earlier deletions emptied the newest-first list
+  // Reddit's lists stop at about 1000 items and don't fill the gaps deleted items leave: here the
+  // newest 1000 comments were deleted, so the newest-first list shows almost nothing.
+  fake = createFakeReddit({ bulkComments: 1100, deletedBulk: 1000 });
+  await open();
+  await scan(false);
+  const shallow = Number(((await page.textContent('#counts')).match(/(\d+) total/) || [])[1]);
+  check(/earlier scan saw Reddit's lists leave out some of your comments/.test(await page.textContent('#capNote')),
+    `after the items an earlier scan found are deleted, the list still says Reddit may be leaving some out (${await page.textContent('#capNote')})`);
+  await scan(true);
+  const deepTotal = Number(((await page.textContent('#counts')).match(/(\d+) total/) || [])[1]);
+  check(shallow === 9 && deepTotal === 109 && /gaps left by deleted ones/.test(await page.textContent('#capNote')),
+    `deep scan finds the older items hidden behind deleted ones (${shallow} without, ${deepTotal} with deep scan) and says some may still be missing`);
 
   // ---------------------------------------------------------------- 12b. Reddit data export: everything past the 1000 cap
   fake = createFakeReddit({ bulkComments: 1100 });
@@ -392,12 +480,15 @@ with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
   const log12b = await page.textContent('#jobLog');
   check(listed12 === 1005 && await totalNow() === 1108 && /103 more items in the list \(1108 in total\)/.test(await alertText()),
     `the data export adds the items Reddit's lists leave out (${listed12} listed, then ${await totalNow()}: ${await alertText()})`);
-  check(/1 are deleted already/.test(log12b) && /1 couldn't be found/.test(log12b) && !(await page.isVisible('#capNote')) && fake.count(/\/api\/info/) === 12,
-    'deleted and unknown items are left out, saved items of other people are ignored, and the 1000-item warning goes away');
+  check(/1 are deleted already/.test(log12b) && /1 couldn't be found/.test(log12b) && !(await page.isVisible('#capNote')) && fake.count(/\/api\/info/) === 13,
+    `deleted and unknown items are left out, saved items of other people are ignored, and the 1000-item warning goes away (${fake.count(/\/api\/info/)} look-ups)`);
+  const row12b = await rowText('t1_b1050');
+  check(/on: What is your favourite food\?/.test(row12b), `a comment added from the data export shows the title of its post (${row12b})`);
   await open(); // later, in a new tab: the export is remembered
   check(/1,109 items are looked up again on every scan/.test(await page.textContent('#exportNote')), 'the data export is remembered for this account');
   await scan(false);
-  check(await totalNow() === 1108, `a new scan includes the items from the data export (${await totalNow()})`);
+  const row12b2 = await rowText('t1_b1050');
+  check(await totalNow() === 1108 && /on: What is your favourite food\?/.test(row12b2), `a new scan includes the items from the data export, with their post titles (${await totalNow()}: ${row12b2})`);
   await selectWhere((id) => id === 't1_b1050');
   await act('[data-action=delete]');
   await confirm('DELETE');
@@ -408,6 +499,19 @@ with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
   await page.click('#forgetExport');
   await scan(false);
   check(await totalNow() === 1005 && await page.isVisible('#capNote'), `"Forget it" goes back to what Reddit lists (${await totalNow()})`);
+  // Everything is deleted after the data export was added: the list doesn't go back to saying
+  // that some items may be missing (the export accounted for all of them).
+  fake = createFakeReddit({ bulkComments: 1100 });
+  await open();
+  await scan(false);
+  await page.evaluate(() => { document.getElementById('alert').textContent = ''; });
+  await page.setInputFiles('#importFile', exportZip);
+  await waitAlert(/Data export added|^Stopped/);
+  for (const d of fake.state.things.values()) if (d._owner === 'tester') { d.author = '[deleted]'; d.body = '[deleted]'; d.selftext = '[deleted]'; }
+  await act('#scanBtn'); // (an empty list shows no counts, so not scan())
+  await waitAlert(/Scan (complete|stopped)/);
+  check(/Scan complete/.test(await alertText()) && (await page.textContent('#counts')) === '' && !(await page.isVisible('#capNote')) && !(await page.isVisible('#exportNote')) && !/earlier scan saw/.test(await page.textContent('#jobLog')),
+    `once everything in the data export has been deleted, the list doesn't say items may still be missing (${await alertText()} ${await page.textContent('#capNote')})`);
 
   // ---------------------------------------------------------------- 12c. the browser keeps the Reddit login from the extension page
   const routeTabs = () => ctx.pages().filter((p) => /^https:\/\/www\.reddit\.com\/robots\.txt/.test(p.url()));
@@ -429,6 +533,23 @@ with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
   await page.waitForTimeout(500);
   check(await page.isVisible('#loginView') && routeTabs().length === 0,
     `really logged out: the log-in screen, and no reddit.com tab is left open (${routeTabs().length})`);
+
+  // ---------------------------------------------------------------- 12d. changes Reddit refuses although you're logged in
+  // (items taken down by Reddit, for example): a reddit.com tab is tried once, quietly, and not
+  // again for the next refusal.
+  fake = createFakeReddit({ lockedEdits: ['t3_self', 't1_m1', 't1_evil'] });
+  await open();
+  await scan(false);
+  await selectWhere((id) => ['t3_self', 't1_m1', 't1_evil'].includes(id));
+  await page.fill('#delay', '0');
+  await act('[data-action=edit]');
+  await confirm('EDIT');
+  await waitAlert(/^(Done|Stopped)/);
+  await files();
+  const log12d = await page.textContent('#jobLog');
+  const tabs12d = fake.count(/robots\.txt/);
+  check(tabs12d <= 1 && routeTabs().length === 0 && !/doesn't let this page use your Reddit login/.test(log12d) && /3 failed/.test(await alertText()),
+    `changes Reddit refuses are reported, without a reddit.com tab for each one (${tabs12d} tab opened; ${await alertText()})`);
 
   // ---------------------------------------------------------------- 13. the real chrome.downloads API
   fake = createFakeReddit();

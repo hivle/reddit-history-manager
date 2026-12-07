@@ -14,7 +14,7 @@ let filtered = [];
 let filteredIds = new Set();
 const selected = new Set();
 let page = 0;
-let scanInfo = null;         // { capped: [...], deep, partial }
+let scanInfo = null;         // { capped: [...], gaps: [...], limitSeen: [...], deep, partial }
 let job = null;              // the server's latest job (its log is kept in jobLog)
 let jobLog = [];
 let logSeq = 0;              // log lines received so far
@@ -95,13 +95,18 @@ function download(name) {
 function setJob(j) {
   if (!j) return;
   if (!job || job.id !== j.id) { jobLog = []; logSeq = 0; removedSeen = 0; }
-  if (j.logFrom === logSeq) jobLog.push(...j.log);
+  // The server sends only the new lines, or the whole log after it left out old routine lines.
+  if (j.logFrom === logSeq && (j.logHidden || 0) === ((job && job.id === j.id && job.logHidden) || 0)) jobLog.push(...j.log);
   else jobLog = j.log.slice();
-  if (jobLog.length > 1000) jobLog.splice(0, jobLog.length - 1000);
   logSeq = j.logSeq;
-  // Deleted items leave the list right away.
+  // Deleted items leave the list right away (their rows at once, the rest of the table later).
   if (j.removed.length) {
-    for (const id of j.removed) { items.delete(id); selected.delete(id); }
+    for (const id of j.removed) {
+      items.delete(id);
+      selected.delete(id);
+      const tr = document.querySelector(`#rows tr[data-id="${CSS.escape(id)}"]`);
+      if (tr) tr.remove();
+    }
     invalidate('list');
   }
   removedSeen = j.removedFrom + j.removed.length;
@@ -118,7 +123,7 @@ async function poll() {
   pollTimer = null;
   let j;
   try {
-    ({ job: j } = await api(`/api/job?job=${encodeURIComponent(job ? job.id : '')}&seq=${logSeq}&removed=${removedSeen}`));
+    ({ job: j } = await api(`/api/job?job=${encodeURIComponent(job ? job.id : '')}&seq=${logSeq}&hidden=${(job && job.logHidden) || 0}&removed=${removedSeen}`));
   } catch (e) {
     if (e.status === 401) { location.reload(); return; } // the app was restarted: log in again
     if (job) { job.note = e.message; invalidate('job'); }
@@ -154,7 +159,8 @@ async function finished(j) {
     showAlert(j.status === 'done' ? 'Backup saved to the backups/ folder and downloaded.' : 'Backup stopped — nothing was saved.', j.status === 'done');
   } else {
     const verb = j.status === 'stopped' ? 'Stopped' : 'Done';
-    showAlert(`${verb}: ${j.ok} ok, ${j.failed} failed, ${j.skipped} skipped.${j.failed ? ' Details are in the log below.' : ''}`, j.failed === 0);
+    const left = j.leftForMedia ? ` ${j.leftForMedia} item${j.leftForMedia > 1 ? 's were' : ' was'} left alone because ${j.leftForMedia > 1 ? 'their' : 'its'} images or videos couldn't be saved in the backup: try again later, or untick "Images & videos" to change ${j.leftForMedia > 1 ? 'them' : 'it'} without saving the files.` : '';
+    showAlert(`${verb}: ${j.ok} ok, ${j.failed} failed, ${j.skipped} skipped.${left}${j.failed ? ' Details are in the log below.' : ''}`, j.failed === 0 && !left);
   }
 }
 
@@ -198,8 +204,8 @@ function invalidate(what) {
 function flush() {
   if (dirty.job) { dirty.job = false; renderJob(); }
   if (dirty.list || dirty.table) {
-    // While a job runs, redraw a big table at most about once a second.
-    const minGap = running() ? Math.min(Math.max(lastTableCost * 10, 250), 1500) : 0;
+    // While a job runs, redrawing the table may take at most about a tenth of the time.
+    const minGap = running() ? Math.max(lastTableCost * 10, 250) : 0;
     const wait = minGap - (Date.now() - lastTableAt);
     if (wait > 0) {
       if (!delayedTable) { delayedTable = true; setTimeout(() => { delayedTable = false; invalidate('table'); }, wait); }
@@ -279,6 +285,9 @@ function renderCounts() {
     : hidden ? `the ${hidden} selected items are hidden by your filters` : 'Nothing selected yet';
 }
 
+const ROW_CHUNK = 1500;
+let tableGen = 0;
+
 function rowHtml(it) {
   const sel = selected.has(it.id);
   return `<tr class="${sel ? 'sel' : ''}" data-id="${esc(it.id)}">
@@ -308,12 +317,25 @@ function renderTable() {
     cap = `Reddit only lists about 1000 of your ${scanInfo.capped.join(' and ')}, so older ones may be missing here.` +
       (scanInfo.deep ? '' : ' Turn on Deep scan to find more.') +
       ' To find everything, use the Chrome extension with your Reddit data export.';
+  } else if (scanInfo && scanInfo.gaps && scanInfo.gaps.length) {
+    cap = `Reddit's newest-first list of your ${scanInfo.gaps.join(' and ')} doesn't fill the gaps left by deleted ones, so some older items may be missing here (deep scan found some of them). To find everything, use the Chrome extension with your Reddit data export.`;
+  } else if (scanInfo && scanInfo.limitSeen && scanInfo.limitSeen.length) {
+    cap = `An earlier scan saw Reddit's lists leave out some of your ${scanInfo.limitSeen.join(' and ')}, and Reddit doesn't list those again after newer ones are deleted, so some may still be missing here. To find everything, use the Chrome extension with your Reddit data export.`;
   }
   $('capNote').classList.toggle('hidden', !cap);
   $('capNote').textContent = cap;
 
-  $('rows').innerHTML = rows.length ? rows.map(rowHtml).join('')
+  // A long list ("Show: All") is drawn in parts, so the page never freezes.
+  const gen = ++tableGen;
+  const tbody = $('rows');
+  tbody.innerHTML = rows.length ? rows.slice(0, ROW_CHUNK).map(rowHtml).join('')
     : `<tr><td colspan="6" class="empty">${list.length ? 'Nothing matches these filters.' : running() && job.type === 'scan' ? 'Scanning…' : 'Scan your account to see your posts and comments.'}</td></tr>`;
+  const more = (from) => {
+    if (gen !== tableGen || from >= rows.length) return;
+    tbody.insertAdjacentHTML('beforeend', rows.slice(from, from + ROW_CHUNK).filter((it) => items.has(it.id)).map(rowHtml).join(''));
+    setTimeout(() => more(from + ROW_CHUNK), 0);
+  };
+  if (rows.length > ROW_CHUNK) setTimeout(() => more(ROW_CHUNK), 0);
 
   const pages = Math.max(1, Math.ceil(filtered.length / size));
   const start = size === Infinity ? 0 : page * size;
@@ -358,7 +380,8 @@ function renderJob() {
   if (log.dataset.seq !== `${job.id}:${logSeq}`) {
     log.dataset.seq = `${job.id}:${logSeq}`;
     const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
-    log.textContent = jobLog.join('\n');
+    const hiddenNote = job.logHidden ? `(${job.logHidden.toLocaleString('en-US')} routine lines from earlier are not shown)\n` : '';
+    log.textContent = hiddenNote + jobLog.join('\n');
     if (stick) log.scrollTop = log.scrollHeight;
   }
 
@@ -373,7 +396,8 @@ function renderJob() {
   // Always-visible status bar at the bottom of the window while something runs.
   $('statusBar').classList.toggle('hidden', !busy);
   if (busy) {
-    $('statusText').textContent = `${JOB_NAMES[job.type]}… ${job.note ? job.note : stats}`;
+    $('statusText').textContent = job.cancelling && !job.verifying ? 'Stopping…'
+      : `${JOB_NAMES[job.type]}… ${job.note ? job.note : stats}`;
     $('statusBarFill').style.width = (pct === 0 ? 2 : pct) + '%';
     $('statusStop').disabled = !!job.cancelling;
   }
@@ -429,6 +453,7 @@ $('rows').addEventListener('click', (e) => {
   const tr = e.target.closest('tr[data-id]');
   if (!tr || e.target.closest('a')) return;
   const id = tr.dataset.id;
+  if (!items.has(id)) return;
   const on = !selected.has(id);
   if (on) selected.add(id); else selected.delete(id);
   tr.classList.toggle('sel', on);
@@ -586,7 +611,8 @@ async function init() {
   }
   invalidate('list');
   loadSaved();
-  if (st.itemCount) await loadItems().catch((e) => showAlert(e.message));
+  // Even when the list is empty: it also brings the notes about what Reddit's lists left out.
+  await loadItems().catch((e) => showAlert(e.message));
 }
 
 init();

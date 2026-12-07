@@ -120,12 +120,19 @@ async function main() {
   await act('#pwForm button');
   await waitAlert(/wrong username or password|failed|Stopped|HTTP/, 20000);
   check(/wrong username or password/.test(await alertText()), `a wrong password gives a clear message (${await alertText()})`);
+  fake.state.webAppKeys = true;
+  await page.fill('input[name=password]', 'pw');
+  await act('#pwForm button');
+  await waitAlert(/web app|failed|Stopped|HTTP/, 20000);
+  check(/keys belong to a "web app".*Log in with Reddit/.test(await alertText()), `password login with "web app" keys explains what to do (${await alertText()})`);
+  fake.state.webAppKeys = false;
   await page.fill('input[name=password]', 'pw');
   await page.click('#pwForm button');
   await page.waitForSelector('#appView:not(.hidden)');
   check((await page.textContent('#username')) === 'u/tester', 'logs in with username and password');
   const cookie = (await ctx.cookies()).find((c) => c.name === 'rc_sid');
-  check(cookie && cookie.httpOnly && cookie.sameSite === 'Lax', 'the session cookie is HttpOnly and SameSite=Lax');
+  check(cookie && cookie.httpOnly && cookie.sameSite === 'Lax' && cookie.expires > Date.now() / 1000 + 6 * 86400,
+    'the session cookie is HttpOnly and SameSite=Lax, and survives closing the browser (a week)');
   await page.click('#logoutBtn');
   await page.waitForSelector('#loginView:not(.hidden)');
   await page.click('#oauthBtn');
@@ -135,8 +142,16 @@ async function main() {
   // ---------------------------------------------------------------- 2. scan
   await scan(true);
   check(/9 total/.test(await page.textContent('#counts')), `scan finds all 9 items (${await page.textContent('#counts')})`);
-  check(fake.count(/sort=top/) === 0, 'deep scan skips extra sort orders when the account has fewer than 1000 items');
+  check(fake.count(/sort=top/) >= 1 && !(await page.isVisible('#capNote')),
+    'deep scan also checks other sort orders for a small account (deleted items leave gaps in Reddit\'s lists), and has nothing to warn about');
   check(fake.count(/oauth\.reddit\.com\/user\/tester\/comments\?/) >= 1 && fake.count(/\.json/) === 0, 'uses the official API (oauth.reddit.com, no .json pages)');
+
+  // ---------------------------------------------------------------- 2b. renewing the login during a job survives a hiccup at Reddit's login service
+  fake.state.expireToken = true;
+  fake.state.tokenHiccups = 2;
+  await scan(false);
+  check(/Scan complete/.test(await alertText()) && fake.state.tokenHiccups === 0 && /9 total/.test(await page.textContent('#counts')),
+    `a hiccup while renewing the login is retried instead of stopping the job (${await alertText()})`);
 
   // ---------------------------------------------------------------- 3. default web-page backup
   await page.check('#bkThreads');
@@ -223,6 +238,15 @@ async function main() {
   await waitAlert(/Backup saved|Stopped/);
   const [threadFile2] = await files(1);
   check(threadFile2 && /thread-txt/.test(threadFile2), `a share link that doesn't redirect is followed through the page it leads to (${await alertText()})`);
+  await page.fill('#threadUrl', 'https://v.redd.it/vidpost');
+  await act('#threadBtn');
+  await waitAlert(/Backup saved|Stopped/);
+  const [threadFile3] = await files(1);
+  check(threadFile3 && /thread-vid/.test(threadFile3), `a link to a video saves the thread of its post (${await alertText()})`);
+  await page.fill('#threadUrl', 'https://i.redd.it/6dc1n2kv8xbc1.jpeg');
+  await act('#threadBtn');
+  await waitAlert(/Backup saved|Stopped/);
+  check(/address of a picture or video, not of a post/.test(await alertText()) && !(await files()).length, `a link to a picture file is explained, not looked up as a post (${await alertText()})`);
 
   await page.fill('#threadUrl', 'https://www.reddit.com/r/secret/comments/priv/private_post/');
   await act('#threadBtn');
@@ -246,6 +270,8 @@ async function main() {
   check(firstDel > 0, 'deletes were sent');
   check(/1 of 4 changes did not go through/.test(await page.textContent('#jobLog')), 'verification catches a delete that silently failed');
   check(/6 total/.test(await page.textContent('#counts')), `the failed item is back in the list (${await page.textContent('#counts')})`);
+  await page.selectOption('#pageSize', '0');
+  check(/on: Funny video/.test((await page.textContent('#rows tr[data-id="t1_m2"]')) || ''), 'the item put back keeps the title of its post');
   check(!(await page.isVisible('#statusBar')) && await page.isVisible('#downloadBtn'), 'status bar hides when the job ends, and the safety backup can be downloaded');
 
   // ---------------------------------------------------------------- 7. edit: archived skipped, Reddit's edit limit waited out, edit verified
@@ -349,7 +375,8 @@ async function main() {
   check(fake.count(/\/api\/del/) === 0 && /Could not save the backup file.*Nothing was changed/.test(await alertText()), `nothing is deleted when the backup file can't be saved (${await alertText()})`);
 
   // ---------------------------------------------------------------- 11. jobs keep running without the page; Stop button
-  fake = createFakeReddit();
+  // (the posts, which are deleted first, only pretend to be deleted: the check afterwards must notice)
+  fake = createFakeReddit({ silentFail: ['t3_img', 't3_gal', 't3_self', 't3_link'] });
   await scan(false);
   await selectWhere((id) => id.startsWith('t1_') || id.startsWith('t3_'));
   await page.fill('#delay', '1500');
@@ -369,8 +396,11 @@ async function main() {
   await waitAlert(/^(Done|Stopped)/);
   const n11 = fake.count(/\/api\/del/);
   check(/^Stopped/.test(await alertText()) && n11 >= 1 && n11 < 9, `Stop ends the job early (${n11} of 9 deleted)`);
+  await page.waitForTimeout(1200);
+  const gone11 = [...fake.state.things.values()].filter((d) => d._owner === 'tester' && d.author === '[deleted]').length;
   const shown = Number(((await page.textContent('#counts')).match(/(\d+) total/) || [])[1]);
-  check(shown === 9 - n11, `deleted items leave the list (${shown} left)`);
+  check(/Checked with Reddit: \d+ of \d+ changes did not go through/.test(await page.textContent('#jobLog')) && shown === 9 - gone11,
+    `after Stop, the changes are still checked with Reddit: deleted items leave the list, a delete that silently did nothing stays (${shown} shown, ${gone11} really deleted)`);
 
   // ---------------------------------------------------------------- 12. deep scan past the 1000 cap
   fake = createFakeReddit({ bulkComments: 1100, rateWindow: { limit: 30, seconds: 8 } });
@@ -380,6 +410,19 @@ async function main() {
   check(total > 1000 && await page.isVisible('#capNote'), `deep scan finds more than the 1000 cap (${total}) and warns about the limit`);
   check(fake.state.got429 === 0, `requests are spread out so Reddit never has to say "slow down" (${fake.state.got429} refused, ${fake.state.requests.length} requests in ${Math.round((Date.now() - t12) / 1000)}s)`);
   check(fake.count(/sort=top&t=(day|week|month|year)/) === 0, 'deep scan skips "top of the past week" etc. when the newest-first list already reaches further back');
+
+  // ---------------------------------------------------------------- 12a. deep scan when earlier deletions emptied the newest-first list
+  // Reddit's lists stop at about 1000 items and don't fill the gaps deleted items leave: here the
+  // newest 1000 comments were deleted, so the newest-first list shows almost nothing.
+  fake = createFakeReddit({ bulkComments: 1100, deletedBulk: 1000 });
+  await scan(false);
+  const shallow = Number(((await page.textContent('#counts')).match(/(\d+) total/) || [])[1]);
+  check(/earlier scan saw Reddit's lists leave out some of your comments/.test(await page.textContent('#capNote')),
+    `after the items an earlier scan found are deleted, the list still says Reddit may be leaving some out (${await page.textContent('#capNote')})`);
+  await scan(true);
+  const deepTotal = Number(((await page.textContent('#counts')).match(/(\d+) total/) || [])[1]);
+  check(shallow === 9 && deepTotal === 109 && /gaps left by deleted ones/.test(await page.textContent('#capNote')),
+    `deep scan finds the older items hidden behind deleted ones (${shallow} without, ${deepTotal} with deep scan) and says some may still be missing`);
 
   // ---------------------------------------------------------------- 13. the server protects itself
   const sid = (await ctx.cookies()).find((c) => c.name === 'rc_sid').value;
